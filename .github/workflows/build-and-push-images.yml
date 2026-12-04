@@ -192,6 +192,9 @@ jobs:
     if: github.event_name == 'push' || inputs.deploy_azure
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Validate Azure & Docker Hub secrets
         env:
           AZURE_HOST: ${{ secrets.AZURE_HOST }}
@@ -223,6 +226,30 @@ jobs:
           chmod 600 ~/.ssh/azure_deploy_key
           ssh-keyscan -p "${AZURE_SSH_PORT}" -H "${AZURE_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
 
+      - name: Upload deploy files to Azure VM
+        env:
+          AZURE_HOST: ${{ secrets.AZURE_HOST }}
+          AZURE_USER: ${{ secrets.AZURE_USER }}
+          AZURE_SSH_PORT: ${{ secrets.AZURE_SSH_PORT || '22' }}
+          AZURE_DEPLOY_DIR: ${{ secrets.AZURE_DEPLOY_DIR }}
+        run: |
+          REMOTE_DEPLOY_DIR="${AZURE_DEPLOY_DIR:-cvat-lidar-3d-autolabel}"
+          ssh \
+            -i ~/.ssh/azure_deploy_key \
+            -p "${AZURE_SSH_PORT}" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "${AZURE_USER}@${AZURE_HOST}" \
+            "mkdir -p '${REMOTE_DEPLOY_DIR}/cvat-ui-integration' '${REMOTE_DEPLOY_DIR}/weights/clip' '${REMOTE_DEPLOY_DIR}/workspaces'"
+          scp \
+            -i ~/.ssh/azure_deploy_key \
+            -P "${AZURE_SSH_PORT}" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            cvat-ui-integration/build-and-deploy.sh \
+            cvat-ui-integration/docker-compose.autolabel.yml \
+            "${AZURE_USER}@${AZURE_HOST}:${REMOTE_DEPLOY_DIR}/cvat-ui-integration/"
+
       - name: Authenticate Docker Hub on Azure VM
         env:
           AZURE_HOST: ${{ secrets.AZURE_HOST }}
@@ -243,7 +270,7 @@ jobs:
             "${AZURE_USER}@${AZURE_HOST}" \
             "docker login -u '${DOCKERHUB_USERNAME}' --password-stdin"
 
-      - name: Pull & deploy latest CPU images from Docker Hub on Azure VM
+      - name: Pull & deploy CVAT Core + AutoLabel (CPU) on Azure VM
         env:
           AZURE_HOST: ${{ secrets.AZURE_HOST }}
           AZURE_USER: ${{ secrets.AZURE_USER }}
@@ -265,20 +292,23 @@ jobs:
           CVAT_HOST="$1"
           DOCKERHUB_USERNAME="$2"
           CVAT_VERSION="$3"
-          DEPLOY_DIR="${4:-$HOME/cvat-lidar-3d-autolabel}"
-
-          if [ ! -d "${DEPLOY_DIR}" ]; then
-            echo "ERROR: Deploy directory not found on Azure VM: ${DEPLOY_DIR}" >&2
-            echo "Run initial bootstrap on the server first." >&2
-            exit 1
-          fi
+          DEPLOY_DIR="$(cd "${4:-$HOME/cvat-lidar-3d-autolabel}" && pwd)"
+          CVAT_DIR="$(dirname "${DEPLOY_DIR}")/cvat"
 
           cd "${DEPLOY_DIR}"
+          chmod +x cvat-ui-integration/build-and-deploy.sh
 
-          echo "=== [1/5] Updating repository in ${DEPLOY_DIR} ==="
-          git pull --ff-only origin main
+          echo "=== [1/4] Ensuring CVAT Core (${CVAT_VERSION}) compose files exist in ${CVAT_DIR} ==="
+          if [ ! -f "${CVAT_DIR}/docker-compose.yml" ]; then
+            mkdir -p "${CVAT_DIR}"
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://github.com/cvat-ai/cvat/archive/refs/tags/${CVAT_VERSION}.tar.gz" \
+              | tar -xz --strip-components=1 -C "${CVAT_DIR}"
+          else
+            echo "  [skip] ${CVAT_DIR}/docker-compose.yml already exists"
+          fi
 
-          echo "=== [2/5] Ensuring model weights exist ==="
+          echo "=== [2/4] Ensuring model weights exist ==="
           mkdir -p weights/clip
           download_weight() {
             local target="$1"
@@ -298,24 +328,33 @@ jobs:
           chmod -R a+rX weights
           sudo -n chown -R 1000:1000 weights 2>/dev/null || true
 
-          echo "=== [3/5] Checking core CVAT server container ==="
-          if ! docker ps --format '{{.Names}}' | grep -qx 'cvat_server'; then
-            echo "ERROR: Core CVAT container 'cvat_server' is not running." >&2
-            echo "Start core CVAT (v2.74.1) first before running CD." >&2
-            exit 1
-          fi
-
-          echo "=== [4/5] Pulling & deploying cvat_ui + cvat_autolabel (CPU) from Docker Hub ==="
+          echo "=== [3/4] Pulling & deploying CVAT + AutoLabel (CPU) from Docker Hub ==="
           export CVAT_HOST
           export CVAT_VERSION
+          export CVAT_DIR
+          export AUTOLABEL_ROOT="${DEPLOY_DIR}"
           export DOCKERHUB_USERNAME
           export CVAT_AUTOLABEL_UI_IMAGE="${DOCKERHUB_USERNAME}/cvat-ui:${CVAT_VERSION}-autolabel"
           export CVAT_AUTOLABEL_BACKEND_IMAGE="${DOCKERHUB_USERNAME}/cvat-lidar-3d-backend:latest"
-          ./cvat-ui-integration/build-and-deploy.sh --pull
 
-          echo "=== [5/5] Verifying cvat_autolabel health ==="
+          if ! docker ps --format '{{.Names}}' | grep -qx 'cvat_server'; then
+            echo "  Core CVAT is not running; bootstrapping full CVAT (${CVAT_VERSION}) + AutoLabel stack..."
+            docker compose \
+              -f "${CVAT_DIR}/docker-compose.yml" \
+              -f "${DEPLOY_DIR}/cvat-ui-integration/docker-compose.autolabel.yml" \
+              pull cvat_ui cvat_autolabel
+            docker compose \
+              -f "${CVAT_DIR}/docker-compose.yml" \
+              -f "${DEPLOY_DIR}/cvat-ui-integration/docker-compose.autolabel.yml" \
+              up -d
+          else
+            echo "  Core CVAT is already running; updating cvat_ui + cvat_autolabel..."
+            ./cvat-ui-integration/build-and-deploy.sh --pull
+          fi
+
+          echo "=== [4/4] Verifying cvat_autolabel health ==="
           healthy=0
-          for i in $(seq 1 15); do
+          for i in $(seq 1 30); do
             if docker exec cvat_autolabel curl -fsS http://127.0.0.1:8766/api/health >/dev/null 2>&1; then
               healthy=1
               break
