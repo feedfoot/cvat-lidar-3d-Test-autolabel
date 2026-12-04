@@ -1,0 +1,527 @@
+# Kế hoạch đưa các tool kiểu VinFast vào bản CVAT local
+
+Tài liệu này là kế hoạch triển khai các tool trong [Tong_hop_tool_CVAT_VinFast.docx](Tong_hop_tool_CVAT_VinFast.docx)
+lên bản CVAT đang chạy ở máy local. Mục 2 của file Word liệt kê 21 tool; ở đây mỗi tool được gắn vào một giai đoạn,
+có danh sách file cần sửa, cách kiểm thử và điều kiện xong.
+
+## 1. Hiện trạng local (kiểm tra ngày 2026-12-04)
+
+| Thành phần | Hiện trạng |
+| --- | --- |
+| CVAT | v2.74.1, mã nguồn ở `~/cvat-day2`, chạy bằng docker compose |
+| Giao diện | Image `sual/cvat-ui:v2.74.1-autolabel`, build bằng `cvat-ui-integration/build-and-deploy.sh` |
+| Sidecar | Container `cvat_autolabel` (FastAPI, cổng 8766), đi qua traefik ở `/autolabel` |
+| Dữ liệu | nuScenes-mini trong `datasets/nuscenes`, GT để đánh giá trong `datasets/nuscenes_cvat` |
+| Pose | Header PCD có dòng `# NUSCENES_POSE:` (do `nuscenes_profile.py` ghi), nên đổi được sang toạ độ global |
+
+**Cách build giao diện.** Script chép `cvat-ui`, `cvat-core`, `cvat-canvas3d`... từ `~/cvat-day2` sang một thư mục
+tạm, rồi áp các patch theo thứ tự:
+
+1. `autolabel-ui.patch`
+2. `point-cloud-appearance.patch`
+3. `liquid-glass.patch`
+4. `review-tools.patch`
+5. `ui-rebuild.patch`
+6. `global-map.patch`
+
+Sau đó script build image và `docker compose up`.
+
+**Sidecar.** Sidecar đã có sẵn những gì các tool cần:
+
+- Client CVAT: `download_job_frame`, `get_job_annotations`.
+- Mẫu endpoint đọc point cloud của job rồi chạy thuật toán: `/api/qc/run` → `run_job_qc`, có cache theo frame.
+- Image không mount code, nên mỗi lần sửa Python phải build lại.
+
+**Chưa commit.** Các thay đổi sau đang nằm ngoài git:
+
+- `global-map.patch` (untracked), và phần sửa `build-and-deploy.sh` để áp patch này.
+- Phần bỏ chế độ KITTI và LiDAR-only.
+- File Word tổng hợp.
+
+## 2. Kiến trúc: chia việc giữa trình duyệt và sidecar
+
+### Nguyên tắc
+
+1. **Thuật toán cần point cloud viết bằng Python trong sidecar.** Gồm Snap, Fit ground, Snap the sequence và chấm
+   điểm CheckID. Code đặt trong package mới `app/modules/lidar_3d/tools/`. Lý do:
+   - Dùng lại được tracker, refiner, L-Shape và các hàm mặt đất đã có.
+   - Test được bằng `unittest`.
+   - Đo được trên GT nuScenes bằng chính code đó, giống cách VinFast đo “90%”.
+2. **Sidecar không ghi vào CVAT.**
+   - Giao diện gửi lên các box hiện tại (kể cả thay đổi chưa lưu) cùng `job_id` và frame.
+   - Sidecar tải point cloud (có cache) rồi trả về box đề xuất và báo cáo.
+   - Giao diện hiện bản xem trước, người dùng bấm Apply thì mới ghi.
+   - Người dùng vẫn quyết định khi nào Save.
+3. **Tool không cần point cloud chạy thẳng trong trình duyệt**: tô màu timeline, Sync size to all, đặt anchor,
+   Multi-frame mode, Global map. Các tool này phản hồi ngay, không cần gọi mạng.
+4. **Bảng giới hạn kích thước chỉ có một nguồn**: sidecar trả về qua `GET /api/tools/size-limits`. Số liệu lấy từ
+   `_PRIOR_BOUNDS` trong `qc_rules.py`, có thể ghi đè bằng file `app/config/size_limits.json` khi có guideline thật.
+5. **Thiếu dữ liệu thì báo lỗi**, không đoán. Ví dụ PCD không có pose, hoặc frame không tải được. Quy ước này giống
+   pipeline auto label hiện tại.
+
+### Ghi kết quả về CVAT: một lần Ctrl+Z cho cả lô
+
+Đã kiểm tra trong `~/cvat-day2/cvat-core`:
+
+| Cách | Ưu | Nhược |
+| --- | --- | --- |
+| `ObjectState.save()` từng frame | Giữ nguyên ID của track (#5 vẫn là #5) | Mỗi frame là một bước Undo |
+| `job.annotations.commit(created, deleted, frame)` | Cả lô là một bước Undo (`COMMIT_ANNOTATIONS`) | Xoá rồi tạo lại nên track đổi ID |
+| Transaction của history (`beginTransaction` / `endTransaction` trong `annotations-history.ts`) | Giữ ID **và** một bước Undo | Chỉ dùng nội bộ trong cvat-core, cần patch nhỏ để mở ra ngoài |
+
+**Chọn cách thứ ba** (spike ở giai đoạn 0 đã chạy được, xem mục 6).
+
+- `vf-tools.patch` mở hàm `job.actions.transaction(fn)` trong `cvat-core`. Hàm này gọi `beginTransaction`, chạy `fn`
+  (các `ObjectState.save()`), rồi gọi `endTransaction`; nếu `fn` ném lỗi thì gọi `abortTransaction` để trả lại như cũ.
+  Bước Undo có tên `Applied tool`.
+- Transaction gốc của cvat-core bắt mọi thao tác phải cùng một frame. Patch thêm tuỳ chọn `multiFrame` cho
+  `HistoryTransaction`; frame của bước Undo là frame đầu tiên được sửa, và Ctrl+Z đưa người dùng về frame đó.
+- Mỗi `save()` trên track tạo keyframe, nên các frame sau đó đổi giá trị nội suy. Tool phải tính xong mọi giá trị
+  đích từ trạng thái ban đầu rồi mới ghi, không đọc lại frame sau khi đã ghi frame trước.
+- Ghi xong thì gọi `fetchAnnotationsAsync()` của cvat-ui để redux cập nhật danh sách object và lịch sử Undo; nếu
+  không, nút Undo và Ctrl+Z chưa thấy bước mới cho tới lần đổi frame sau.
+
+Riêng việc gộp track cho CheckID thì dùng `job.annotations.merge(states)` có sẵn. CVAT 3D đã có Merge control, và
+gộp xong là một bước Undo (`MERGED_OBJECTS`).
+
+### Bố cục code mới
+
+```
+cvat-ui-integration/
+  src/vf-tools/                 # chép vào cvat-ui/src/vf-tools khi build (giống liquid-glass, review-log)
+    api.ts                      # gọi sidecar: `${getAutoLabelDashboardUrl()}/api/tools/...`
+    cuboid.ts                   # ObjectState.points <-> box (x, y, z, l, w, h, yaw, pitch, roll); đổi H giữ đáy
+    apply.ts                    # ghi kết quả trong một transaction
+    pcd.ts                      # tải PCD của frame + pose từ header, cache LRU (tách ra từ map-builder.ts)
+    tools.ts                    # danh mục tool của menu Auto ▸ (id, nhóm, phạm vi, chạy ở sidecar hay trình duyệt)
+    menu.tsx                    # các mục thêm vào menu ⋮ của box
+    host.tsx, run.ts            # gắn trong workspace 3D: chạy tool, mở bảng xem trước, phím tắt
+    preview-dialog.tsx          # bảng xem trước dùng chung (giống hộp thoại Snap sequence)
+    dev-debug.ts                # chỉ bản dev: window.vfDebug
+    limits.ts, timeline/        # giai đoạn 2
+    anchors/                    # giai đoạn 3
+    multi-frame/                # giai đoạn 5
+    check-id/                   # giai đoạn 7
+  vf-tools.patch                # chỉ nối dây: menu object, nút top bar, phím tắt, transaction trong cvat-core
+app/modules/lidar_3d/tools/
+  boxes.py                      # điểm CVAT <-> box9; mở rộng cvat_cuboid_to_box7 thêm pitch/roll
+  pointcloud_cache.py           # LRU theo (job_id, frame), dùng client.download_job_frame + pose header
+  base.py                       # ToolBox / ToolInput / ToolResult, danh sách tool (registered_tools)
+  limits.py                     # bảng kích thước dùng chung cho QC, timeline và tool
+  raise_test.py                 # tool thử của giai đoạn 1
+  ground.py, snap.py, track.py, check_id.py
+app/tools_api.py                # router /api/tools/*, gắn vào app/server.py
+tests/test_tools_*.py
+scripts/eval_tools.py           # đo trên nuScenes-mini, GT bị làm nhiễu
+```
+
+`vf-tools.patch` áp **sau** `global-map.patch` (bước `[UI 4f/5]` của `build-and-deploy.sh`). Cờ `--no-vf-tools` bỏ
+qua bước này, giống `--no-review-tools`.
+
+## 3. Các giai đoạn
+
+Thứ tự ưu tiên theo mục 5 của file Word:
+
+| Giai đoạn | Nội dung | Ưu tiên | Ước lượng (1 người) |
+| --- | --- | --- | --- |
+| 0 | Chuẩn bị: commit hiện trạng, vòng lặp phát triển nhanh, spike Undo, dữ liệu thử | — | 2 ngày |
+| 1 | Nền chung: `vf-tools`, `/api/tools`, cache point cloud, menu Auto ▸ | — | 3–4 ngày |
+| 2 | Timeline tô màu theo giới hạn kích thước, chip Size / Warning | 1 | 2–3 ngày |
+| 3 | Fit ground (chuỗi fallback) + Ground anchor | 1 | 1–1,5 tuần |
+| 4 | Snap this frame / Snap + measure size / Snap every box / heading | 2 | 1,5 tuần |
+| 5 | Multi-frame mode | 2 | 1–1,5 tuần |
+| 6 | Tool cho cả track: Snap the sequence, Fix 180°, Sync size, Analyze track | 3 | 2 tuần |
+| 7 | Hoàn thiện Global map + CheckID | 3 | 2 tuần |
+| 8 | Dashboard QC | 4 | 1 tuần |
+
+Tổng cộng khoảng 10–12 tuần nếu một người làm. Nếu nhóm có ba người, có thể chia như sau:
+
+- Một bạn làm giao diện: giai đoạn 2, 5 và phần UI của 7.
+- Một bạn làm thuật toán: giai đoạn 3, 4, 6 và phần chấm điểm của 7.
+- Một bạn làm tích hợp và đo đạc: giai đoạn 0, 1, 8 và `scripts/eval_tools.py`.
+
+Từ giai đoạn 2 trở đi, các giai đoạn chỉ phụ thuộc vào giai đoạn 1, trừ ba chỗ: giai đoạn 4 dùng `ground.py` của
+giai đoạn 3; giai đoạn 6 dùng `snap.py` và `ground.py`; giai đoạn 7 dùng `pcd.ts`.
+
+---
+
+### Giai đoạn 0. Chuẩn bị — xong ngày 2026-12-04
+
+**Commit hiện trạng.** Đã commit, mỗi phần một commit: `3d04551` Global map, `2915b78` bỏ KITTI / LiDAR-only,
+`b68b144` tài liệu.
+
+**Vòng lặp phát triển giao diện** (không phải build image mỗi lần sửa). Script `cvat-ui-integration/dev-ui.sh`:
+
+```bash
+cd cvat-ui-integration
+./dev-ui.sh stage      # dựng ~/cvat-ui-dev: CVAT + mọi patch, cài package (khoảng 30 giây khi cache đã có)
+./dev-ui.sh serve      # webpack dev server ở http://localhost:3000, tự reload khi sửa
+./dev-ui.sh export     # đưa thay đổi về repo: src/vf-tools/ và vf-tools.patch
+./dev-ui.sh check      # dựng thử vào thư mục tạm để chắc mọi patch còn áp được
+```
+
+- Trong `~/cvat-ui-dev`, tag `vf-base` là CVAT + các patch cũ (chưa có vf-tools). Sửa file CVAT và
+  `cvat-ui/src/vf-tools/` ở đó; `export` lấy `git diff vf-base` (trừ `vf-tools/`) làm `vf-tools.patch`, kể cả file
+  mới. `stage` từ chối chạy nếu còn thay đổi chưa export (`stage --force` để bỏ qua).
+- Đăng nhập: cookie của `localhost` dùng chung giữa các cổng, nên đã đăng nhập ở `:8080` thì `:3000` cũng vào được.
+- CSRF: Django từ chối lệnh ghi có `Origin: http://localhost:3000`. Khi `stage`, script sửa proxy của webpack để gửi
+  `Origin` của API. Sửa này nằm trong `vf-base`, không vào patch, không vào image.
+- Proxy chuyển mọi đường dẫn chứa `/api/` sang `localhost:8080`, kể cả `/autolabel/api/...`, nên gọi được sidecar.
+- Chỉ ở bản dev: `src/vf-tools/dev-debug.ts` gắn `window.vfDebug` (`store`, `job()`) để thử cvat-core từ console.
+  Bản production không có.
+
+**Vòng lặp phát triển sidecar.**
+
+```bash
+./cvat-ui-integration/build-and-deploy.sh --backend-only --dev   # một lần: nạp docker-compose.autolabel.dev.yml
+docker restart cvat_autolabel                                    # sau mỗi lần sửa app/ hoặc pose_frustum/
+```
+
+- `docker-compose.autolabel.dev.yml` mount `app/` và `pose_frustum/` (chỉ đọc) vào `/app`. Sửa `requirements.txt` thì
+  vẫn phải build image.
+- Trong vài giây sau `docker restart`, Traefik trả trang HTML của CVAT cho `/autolabel/...` thay vì lỗi. Đợi sidecar sẵn
+  sàng bằng `docker exec cvat_autolabel curl -s --retry 10 --retry-connrefused http://127.0.0.1:8766/api/capabilities`.
+
+**Spike Undo.** Đã chạy được: một bước Undo cho 31 frame, ID không đổi, Save đúng. Chi tiết ở mục 6.
+
+**Dữ liệu thử.** Hai task mới, mỗi task 41 frame nuScenes-mini đủ 6 camera, GT nằm trong `datasets/nuscenes_cvat`:
+
+| Task / job | Scene | Vì sao chọn |
+| --- | --- | --- |
+| 68 / 61 | `scene-0655` | Bãi đỗ xe, nhiều xe đỗ thành hàng: thử Snap, Sync size, CheckID |
+| 69 / 62 | `scene-0553` | Dốc nhất trong nuScenes-mini (mặt đất nghiêng trung bình 3,1°, tối đa 3,6°): thử Fit ground, pitch/roll |
+
+- Task 68 có kết quả auto label (chế độ track, run `run_b0f6a768e5`) làm điểm xuất phát cho các tool: 277 track
+  (183 car, 47 traffic_cone, 12 truck, 12 pedestrian...). Task 69 để trống cho việc thử ghi.
+- Track bị đứt nhiều: 196 track chỉ dài 1–4 frame, 61 track 5–14 frame, 20 track 15–29 frame, không track nào từ 30
+  frame. Track car dài nhất có 25 frame. Run này dùng code trong working tree (sidecar chạy `--dev`), gồm cả tracker
+  static-first chưa commit. Đây là đầu vào cho việc sửa tracking và cho CheckID ở giai đoạn 7.
+- Auto label trên CPU: 573 giây cho 41 frame, khoảng 14 giây một frame.
+- Task 56 (`scene-0061`, 10 frame) là dữ liệu cũ, không sửa.
+
+**Xong khi:** UI dev chạy ở cổng 3000 và thấy được sidecar; sửa Python có hiệu lực sau khi restart; spike Undo có kết
+luận. Cả ba đã đạt.
+
+### Giai đoạn 1. Nền chung — xong ngày 2026-12-04
+
+**Giao diện (`cvat-ui-integration/src/vf-tools`, nối dây trong `vf-tools.patch`):**
+
+- `api.ts`, `cuboid.ts`, `apply.ts`, `pcd.ts` như mục 2.
+  - `pcd.ts` lấy phần tải PCD và đọc pose từ `map-builder.ts`. Global map giờ đọc frame qua `pcd.ts` (cache LRU
+    120 frame), nên Multi-frame và các tool sau dùng chung, mỗi frame chỉ tải một lần.
+- Menu ⋮ của box cuboid 3D (`object-item-menu.tsx`) có thêm **Open in Multi-frame mode**, **Set as ground anchor
+  (Alt+B)**, **Sync size to all** và **Auto ▸** với bốn nhóm: This frame / Track / Ground anchors / Developer.
+  - Nhóm Developer chỉ có ở bản dev, chứa tool thử **Raise box 10 cm (test)**.
+  - Menu chuột phải trên canvas 3D hiện lại chính object item này, nên có cùng các mục, không cần gắn thêm.
+  - Mục của tool chạy ở sidecar chỉ bật khi `GET /api/tools` có tool đó; tool chạy trong trình duyệt bật khi có
+    trong `BROWSER_TOOLS`. Các mục chưa làm thì mờ, rê chuột thấy "Not available yet".
+- Phím tắt Alt+B và Alt+F đã đăng ký (scope `3D_ANNOTATION_WORKSPACE`), hiện trong bảng phím tắt của CVAT. Hiện tại
+  bấm thì báo "Ground anchors are not available yet"; giai đoạn 3 gắn việc thật.
+- `preview-dialog.tsx`: dòng tóm tắt, bảng có ô chọn từng dòng, nút **Apply N frame(s)** (hoặc **Apply N box(es)**
+  khi có nhiều object). Cột Points in box / Quality / Note chỉ hiện khi tool có trả về trường đó.
+- `host.tsx` gắn một lần trong workspace 3D: tải danh sách tool, chạy tool, mở bảng xem trước, Apply bằng
+  `applyProposals` (một bước Undo), rồi gọi `fetchAnnotationsAsync()`.
+- Phạm vi của tool (`tools.ts`): `box` (box đang chọn ở frame này), `frame` (mọi box của frame), `track` (object
+  đang chọn ở mọi frame nó hiện, kể cả frame nội suy).
+
+**Sidecar:**
+
+- `tools/boxes.py`: điểm cuboid CVAT `[x, y, z, rx, ry, rz, sx, sy, sz, …]` ↔ box9, góc theo thứ tự three.js
+  `'XYZ'` (R = Rx·Ry·Rz, giống canvas 3D). Có `points_in_box`, `to_box_frame`, `bottom_centre`.
+- `tools/pointcloud_cache.py`: LRU theo `(job_id, frame)`, 200 frame, tải song song 4 luồng (mỗi luồng một client
+  CVAT). Frame thiếu `NUSCENES_POSE` thì báo lỗi rõ frame nào. Đổi cài đặt CVAT thì xoá cache.
+- `tools/limits.py`, `GET /api/tools/size-limits?labels=...`: bảng `[min, max]` của l, w, h và `slack`.
+  - `qc_rules.size_range` và `check_size` giờ đọc bảng này, nên Auto QC, timeline (giai đoạn 2) và tool dùng một
+    nguồn. Không có file ghi đè thì số liệu giữ nguyên như trước.
+  - File ghi đè `app/config/size_limits.json` (hoặc đường dẫn trong `AUTOLABEL_SIZE_LIMITS`) được đọc lại khi đổi;
+    file hỏng thì bỏ qua, giữ bảng mặc định và ghi lý do vào `source`.
+- `app/tools_api.py`: `GET /api/tools` (danh sách tool + thống kê cache) và `POST /api/tools/{id}`.
+  - Request: `job_id`, `frame`, `frames`, `boxes: [{client_id, label, frame, points, server_id}]`, `options`.
+  - Response: `proposals: [{client_id, frame, points}]`, `report: [...]`, `summary`, `elapsed_ms`.
+  - Lỗi dữ liệu (thiếu pose, tham số sai) trả 400 kèm lý do; tool không có trả 404; box sai dạng trả 422.
+- Tool mới chỉ cần một module trong `tools/` có `SPEC = ToolSpec(...)` và thêm vào `registered_tools()`.
+- Test: `tests/test_tools_base.py` (16 test: box, cache, bảng kích thước, API qua CVAT giả).
+
+**Đã kiểm tra trên job 61 (task 68), UI dev cổng 3000:**
+
+- Menu ⋮ của track #99 hiện đủ mục, các tool chưa làm bị mờ.
+- Raise box 10 cm chạy trên cả track (25 frame): xem trước đúng. Bỏ chọn frame 14 và 15 rồi Apply 23 frame: 23 frame
+  nâng đúng 0,10 m, hai frame bỏ chọn giữ nguyên. Có một bước `Applied tool` trong cả cvat-core lẫn redux, ID
+  server giữ nguyên. Một lần Ctrl+Z trả lại cả 23 frame và nhảy về frame 13. Không Save.
+- Global map vẫn dựng được 41 frame qua `pcd.ts`.
+- `dev-ui.sh check`: áp đủ 7 patch không lỗi. `tsc --noEmit` của cvat-ui không có lỗi.
+
+### Giai đoạn 2. Timeline tô màu theo giới hạn kích thước
+
+- **Đọc dữ liệu**: dùng `job.annotations.export()` để đọc keyframe của mọi track và mọi shape.
+  - Kích thước giữa hai keyframe là nội suy tuyến tính, nên chỉ cần kiểm tra tại keyframe.
+  - Tính lại khi annotation thay đổi, debounce khoảng 300 ms.
+- **Luật**:
+  - Đỏ: kích thước nằm ngoài [min, max] của class.
+  - Cam: chỉ vượt trong vùng đệm (`SIZE_SLACK` 10%), hoặc lệch hơn 3% so với kích thước chung của track.
+  - Luật lấy giống `check_size` và `check_track_sizes` để kết quả khớp với Auto QC.
+- **Vẽ**:
+  - Dải màu mỏng dưới thanh trượt của player. CVAT có sẵn chỗ cắm `annotationPage.player.slider` trong
+    `player-navigation.tsx`; nếu chỗ cắm không đủ thì patch thẳng vào file.
+  - Chip **Size:N** và **Warning over size:N** cạnh ô số frame; bấm chip để nhảy tới frame lỗi tiếp theo.
+  - Khi rê chuột: dãy ô số frame tô màu.
+- **Xong khi:** số frame lỗi trên timeline khớp với kết quả `/api/qc/run` (phần size) trên cùng job, và sửa một box
+  thì màu đổi trong dưới 1 giây.
+
+### Giai đoạn 3. Fit ground + Ground anchor
+
+**Sidecar, `tools/ground.py`.** Hàm `fit_ground(box, frame, anchors, neighbours)` trả về box mới và báo cáo
+`{source, dz, pitch, roll, n_points, rms}`. Các bước thử lần lượt:
+
+| Bước | Nguồn | Dựa trên code có sẵn |
+| --- | --- | --- |
+| L1 | Vành khuyên quanh đáy box, frame hiện tại, RANSAC | `local_ground_z`, `fit_ground_plane` (qc_rules) |
+| L2 | Như L1 nhưng gộp ±k frame lân cận đã đổi sang global | `pointcloud_cache` + pose header |
+| L3 | Ground anchor: trung vị, hoặc nội suy theo đoạn nối hai anchor | mới |
+| L4 | Mặt phẳng từ gốc LiDAR / ego | `_LocalGroundEstimator.plane_z` |
+| L5 | Mặt nghiêng của cả map (điểm thấp nhất từng ô lưới) | lưới 4 m của `_LocalGroundEstimator` |
+
+- Mỗi bước có điều kiện nhận: số điểm tối thiểu, phủ ít nhất 3 phía box, dốc dưới 15°, RMS dưới 5 cm.
+- Sau khi fit thì kiểm tra lại: điểm của object chìm dưới đáy box dưới 2%.
+- Nhánh vỉa hè (histogram hai đỉnh, roll theo hai bên bánh xe) để làm **sau**, thành 3b, khi L1–L5 đã đo xong.
+- Endpoint `POST /api/tools/fit-ground` nhận `{boxes, anchors, track: bool}`.
+  - Khi `track` bật thì làm mượt z, pitch, roll theo thời gian bằng `rts_smooth` hoặc median trượt.
+
+**Giao diện:**
+
+- **Fit ground** và **Fit ground on the track** trong menu Auto ▸.
+- Sau khi chạy hiện thông báo giống VinFast: “Ground fitted on N frame(s). Road under the box. Δz …, pitch / roll …”.
+- **Anchor**:
+  - Lưu theo job trong `localStorage`, dạng `{client_id, frame, plane}` trong toạ độ global.
+  - Alt+B bật hoặc tắt anchor; box anchor có nhãn ⚓#id.
+  - Alt+F vào chế độ Follow: bấm box để thêm hoặc bớt follower, Alt+F lần nữa để chạy, Esc để thoát; có thanh hướng
+    dẫn ở trên cùng.
+  - Khi chạy Follow, sidecar gọi `fit_ground` với nguồn ép về L3. Nhờ vậy toán của anchor chỉ có một nơi.
+
+**Ghi pitch/roll.** Điểm cuboid CVAT có `rx` và `ry`. Cần kiểm tra canvas 3D vẽ box nghiêng đúng. Pipeline auto
+label vẫn chỉ xuất yaw, không đổi.
+
+**Đo** (`scripts/eval_tools.py ground`):
+
+- Lấy box GT của nuScenes-mini, dịch z ngẫu nhiên ±0,3–1,5 m, chạy `fit_ground`.
+- Tính tỉ lệ |Δz đáy| < 10 cm, tách theo nguồn L1–L5.
+
+**Xong khi:**
+
+- Đạt ≥ 90% với |Δz| < 10 cm, ngang mức VinFast nói.
+- Mỗi kết quả ghi rõ nguồn mặt đất.
+- Một Ctrl+Z hoàn tác cả track.
+- Có test cho từng bước fallback bằng point cloud tổng hợp: mặt phẳng nghiêng, vùng trống, nhiễu.
+
+### Giai đoạn 4. Snap / Autofit cho một frame
+
+**Sidecar, `tools/snap.py`:**
+
+1. Lấy điểm trong hình trụ quanh tâm box, bỏ điểm mặt đất (dùng `ground.py`) và điểm quá cao so với class.
+2. Phồng dần từ tâm theo voxel 0,1–0,2 m.
+   - Dừng khi hết voxel lân cận, khi box vượt kích thước tối đa của class, khi gặp khe trống dọc trục dài (xe đỗ
+     sát nhau), hoặc khi gặp điểm đã thuộc box khác.
+3. Fit hướng bằng L-Shape (`pose_frustum/box_fitting/l_shape_fitter.py`).
+   - Giữ kích thước (**Snap this frame**) hoặc đo lại rồi kẹp trong [min, max] (**Snap + measure size**).
+4. Căn box theo mặt nhìn thấy (logic của `_reanchor_xy` trong `track_anchor_refiner.py`), rồi gọi `fit_ground`.
+5. Báo cáo từng box: “Points in box” trước → sau, Quality, và ghi chú `guessed (no cluster)` / `cut` / `class`.
+   - Không tìm được cụm điểm thì không sửa box.
+
+Hai tool hướng (cần vị trí box ở các frame lân cận, UI gửi kèm trong request):
+
+- **Align heading to motion**: dùng hiệu vị trí trong toạ độ global; bỏ qua khi tốc độ dưới khoảng 1 m/s.
+- **Check heading**: báo khi yaw lệch hướng chuyển động quá 30° hoặc gần 180°.
+
+**Snap every box of this frame**: chạy lần lượt từ box nhiều điểm nhất, điểm đã có chủ thì loại ra.
+
+**Đo** (`scripts/eval_tools.py snap`):
+
+- Làm nhiễu GT: tâm ±0,5 m, yaw ±15°, kích thước ±20%.
+- Dùng các hàm có sẵn trong `nuscenes_eval.py` để so trước và sau Snap: IoU 3D, ASE, AOE, sai số tâm.
+
+**Xong khi:** ≥ 90% box có sai số tâm < 0,3 m sau Snap, và không box nào bị nuốt sang xe bên cạnh trên scene có xe đỗ
+thành hàng.
+
+### Giai đoạn 5. Multi-frame mode
+
+Toàn bộ chạy trong trình duyệt, trong `vf-tools/multi-frame/`. Đây là một lớp phủ toàn màn hình giống Global map
+(dùng `createPortal`), mở bằng nút trên top bar hoặc mục **Open in Multi-frame mode**.
+
+**Thanh công cụ:**
+
+- Exit multi-frame mode.
+- Chọn object, hiện dạng “#id label (N f)”.
+- Grid · 10 / Grid · 30, Row, Pin.
+- Phân trang “P x/y · F#a-b”.
+- Menu Auto Tools, gọi đúng các action của giai đoạn 3, 4 và 6.
+
+**Mỗi ô:**
+
+- Ba view Top / Side / Front, vẽ bằng Canvas 2D. Trình duyệt chỉ cho khoảng 16 WebGL context cùng lúc, nên không dùng
+  WebGL cho 30 ô.
+- Point cloud được cắt quanh box và xoay theo yaw.
+- Frame không có object thì ô màu xám; frame có lỗi kích thước (giai đoạn 2) thì viền đỏ.
+- Bấm vào ô thì CVAT chuyển tới frame đó (`changeFrameAsync`).
+
+**Sửa trực tiếp trong ô** (kéo góc ở Top, kéo cạnh ở Side/Front) để làm **5b**, sau khi bản chỉ xem đã dùng ổn.
+
+**Xong khi:** Grid · 30 của một track 40 frame vẽ xong trong dưới 2 giây khi đã có cache, và các tool Auto chạy được từ
+thanh công cụ.
+
+### Giai đoạn 6. Tool cho cả track
+
+**Sidecar, `tools/track.py`.** Hàm `snap_sequence(track_boxes, ...)` trả về đề xuất cho từng frame và một dòng tóm
+tắt giống hộp thoại của VinFast (points in box, size, ground, seed, số vòng lặp). Thứ tự xử lý:
+
+1. Đổi các box sang toạ độ global.
+2. Chạy Snap từng frame.
+3. Chọn frame seed.
+4. Khoá kích thước cho cả track.
+5. Frame không có cụm điểm thì nội suy bằng Kalman + RTS.
+6. Đồng thuận yaw theo trục.
+7. Fit ground cho cả track.
+8. Lặp lại tới khi ổn định.
+
+Dùng lại code có sẵn:
+
+- `rts_smooth`, `_axis_yaw`, `_weighted_quantile` (khoá kích thước) trong `nuscenes_tracker.py`.
+- `_obs_quality` (chọn frame seed) và `_reanchor_xy` trong `track_anchor_refiner.py`.
+- `ego_motion.py`.
+
+Các hàm này hiện nhận `FrameCandidate3D` / `CuboidPrediction3D`. Cần tách phần tính toán thuần thành hàm nhận mảng
+numpy, để dùng chung cho pipeline auto label và cho tool. Test hiện có phải vẫn qua.
+
+**Các tool còn lại:**
+
+- **Fix 180° flips** và **Align heading to motion (track)**: chạy ở sidecar, dùng cùng phần heading.
+- **Sync size to all**: chạy trong trình duyệt. Lấy kích thước của box đang chọn áp cho mọi frame, giữ cố định mặt
+  nhìn thấy và đáy box.
+- **Analyze track**: chạy `check_track_flips`, `check_track_sizes`, kiểm tra vận tốc nhảy bất thường, liệt kê frame
+  thiếu. Hiện kết quả trong `preview-dialog`, chỉ đọc.
+
+**Giao diện:** dùng `preview-dialog.tsx`, với các cột Object / Frame / Points in box / Quality / Keyframe /
+Pitch / roll / Note. Thời gian chạy:
+
+- Track 91 frame lần đầu phải tải point cloud, có thể mất 10–30 giây.
+- Bản đầu gọi đồng bộ, có thanh tiến độ, timeout 120 giây.
+- Nếu chậm quá thì chuyển sang chạy nền, rồi giao diện hỏi lại kết quả theo id.
+
+**Đo:**
+
+- Làm nhiễu GT theo từng frame của track, so ADE / ASE / AOE trước và sau.
+- Trên task thật: chip Size của track về 0 sau Snap the sequence.
+
+**Xong khi:** cả hai điều trên đạt, Apply là một bước Ctrl+Z, và các track đứng yên không bị kéo lệch.
+
+### Giai đoạn 7. Global map + CheckID
+
+**Global map:**
+
+- Đưa `global-map.patch` vào `vf-tools`, dùng `pcd.ts` chung.
+- Thêm lọc theo **#ID** và quỹ đạo của object đang chọn.
+- Thêm nút **CheckID (N)**.
+
+**Sidecar, `tools/check_id.py`:**
+
+- **Tìm cặp ứng viên**: track A kết thúc, track B bắt đầu trong khoảng G_max frame sau; cùng nhóm class; không có frame
+  nào hai track cùng xuất hiện.
+- **Δ**: khoảng cách giữa vị trí dự đoán (vận tốc không đổi, toạ độ global) và vị trí thật của B.
+- **Vật che**: bắn tia từ LiDAR tới vị trí dự đoán, cắt box nào thì box đó là vật che (“Hidden behind #id”).
+- **Điểm**: kết hợp Δ, độ dài khoảng mất, độ giống kích thước, độ giống yaw, vận tốc trước và sau.
+- **Chuỗi**: A → B → C gom thành “Chain”.
+- Endpoint `POST /api/tools/check-id`. Giao diện gửi toàn bộ track của job (kể cả thay đổi chưa lưu).
+- Danh sách đã duyệt (Reviewed / Reject) lưu ở `workspaces/check_id/{job_id}.json` để không đề xuất lại.
+
+**Giao diện (panel trong Global map):**
+
+- Hai tab To review / Reviewed.
+- Mỗi thẻ cặp có Check / Merge / Reject; mỗi chuỗi có Dismiss.
+- **Check**: phóng tới cặp, hiện box frame cuối của A và frame đầu của B, có Play the link.
+- **Merge**: `job.annotations.merge([A, B])`.
+- **Xem camera**: bản đầu chỉ chuyển CVAT tới frame và mở ảnh camera đang có (review-tools). Hộp thoại 8 camera riêng
+  để làm sau.
+
+**Đo:**
+
+- Trên nuScenes-mini, cắt các track GT (bỏ 5–20 frame giữa chừng, đổi ID đoạn sau).
+- Tính precision và recall của các đề xuất Merge.
+- Đo thêm trên output thật của tracker, so với `instance_token`.
+
+**Xong khi:** precision ≥ 0,9 ở top đề xuất, và Merge / Reject được lưu lại.
+
+### Giai đoạn 8. Dashboard QC
+
+- Thêm tab QC vào dashboard Auto Label ở `/autolabel`.
+- Theo từng job: số lỗi theo loại (kích thước, nổi/chìm, trùng, lật heading, nghi đổi ID); thời gian duyệt từ review
+  log; tỉ lệ box phải sửa sau auto label.
+- Dữ liệu lấy từ `run_job_qc`, `check_id` và `/api/review-log/{job_id}/summary`.
+
+## 4. Kiểm thử chung
+
+| Mức | Cách làm |
+| --- | --- |
+| Unit | `tests/test_tools_*.py`, point cloud tổng hợp; chạy `.venv/bin/python -m unittest discover -s tests -t .` |
+| Đo trên GT | `scripts/eval_tools.py {ground,snap,track,checkid}` trên nuScenes-mini; ghi kết quả vào cuối tài liệu này |
+| Patch | `build-and-deploy.sh --stage-only <dir>` sau mỗi thay đổi patch; build ở chế độ production phải sạch |
+| Thủ công | Checklist trên CVAT local cho từng tool: chạy, xem trước, Apply, Ctrl+Z, Save, reload trang thấy đúng |
+
+## 5. Rủi ro
+
+| Rủi ro | Cách giảm |
+| --- | --- |
+| Patch xung đột với 6 patch hiện có | Code mới để trong file riêng (`vf-tools/`); patch chỉ nối dây; kiểm tra bằng `--stage-only` |
+| Track đổi ID khi ghi cả lô | Đã loại bỏ: transaction nhiều frame giữ ID (mục 6) |
+| Trình duyệt chậm khi tải nhiều PCD | Một cache `pcd.ts` cho Global map và Multi-frame; giảm mẫu điểm theo voxel |
+| Sidecar dùng tài khoản dịch vụ để tải frame | Chấp nhận ở local; khi nhiều người dùng thì chuyển token của người dùng sang sidecar |
+| Chưa có số liệu guideline của VinFast | `size_limits.json` sửa được, không cần build lại |
+| Tách hàm tracker làm hỏng pipeline auto label | Tách thành hàm thuần, giữ nguyên test cũ; chạy `nuscenes_tune_eval.py` trước và sau |
+
+## 6. Kết quả spike và số đo
+
+### Spike Undo (giai đoạn 0, 2026-12-04)
+
+**Kết luận: dùng được.** Ghi cả lô bằng `job.actions.transaction(fn)` giữ ID của track và chỉ tạo một bước Undo.
+
+Cách thử: UI dev ở cổng 3000, job 62 (task 69, trống). Tạo một track `car` có keyframe ở frame 0 và 40 rồi Save
+(server ID 2483). Trong một transaction, sửa `z` của track trên 31 frame (5 đến 35), mỗi frame một `ObjectState.save()`.
+
+| Kiểm tra | Kết quả |
+| --- | --- |
+| Lịch sử Undo sau khi ghi | Đúng một bước `['Applied tool', 5]` |
+| ID của track | Không đổi: client ID 1, server ID 2483 trước và sau khi sửa, sau Undo |
+| Undo bằng API | Cả 31 frame về giá trị cũ; bước chuyển sang Redo |
+| Redo | Cả 31 frame có lại giá trị mới |
+| Save sau khi sửa | Server có track 2483 với keyframe 0, 5–35, 40 |
+| Ctrl+Z trong UI | Hoàn tác cả 31 frame một lần, UI nhảy về frame 5 |
+| Ctrl+S sau khi Undo | Server còn track 2483 với keyframe 0 và 40 |
+| `fn` ném lỗi giữa chừng | Mọi frame đã sửa được trả lại, không thêm bước Undo, không có thay đổi chưa lưu |
+| Thời gian ghi 31 frame | 3 ms trong cvat-core (chưa tính vẽ lại) |
+| Dữ liệu thật: track car 2582 của task 68 (auto label, 25 frame, 13–37) | Một bước `['Applied tool', 13]`; cả 25 frame đúng giá trị đích; ID giữ nguyên; Undo trả đúng từng frame. Không Save |
+
+Điều rút ra cho các tool sau:
+
+- Phải sửa `HistoryTransaction` của cvat-core để cho phép nhiều frame (tuỳ chọn `multiFrame`); bản gốc báo lỗi
+  "All history actions in a transaction must target the same frame".
+- Mỗi `save()` tạo keyframe nên đổi giá trị nội suy của các frame sau. Tính mọi giá trị đích trước khi ghi.
+- Sau khi ghi phải gọi `fetchAnnotationsAsync()` để nút Undo và Ctrl+Z trong UI thấy bước mới.
+- Patch nằm ở `cvat-ui-integration/vf-tools.patch` (cvat-core: `enums.ts`, `annotations-history.ts`, `session.ts`,
+  `session-implementation.ts`; cvat-ui: `index.tsx` nạp `dev-debug`).
+
+Sau khi thử đã xoá track và Save, task 69 trống lại.
+
+### Nền chung (giai đoạn 1, 2026-12-04)
+
+| Việc | Thời gian |
+| --- | --- |
+| Tool trên 5 frame chưa có trong cache (sidecar tải từ CVAT, 4 luồng) | 1,8 giây |
+| Cùng request khi đã có cache | 39 ms (cả đường đi trình duyệt → proxy → sidecar) |
+| Raise box trên 25 frame, 20 frame chưa có trong cache | 4,0 giây |
+| Apply 23 frame trong trình duyệt | dưới 1 giây |
+
+Một frame nuScenes chiếm khoảng 0,4 MB trong cache (35 nghìn điểm). Đếm điểm trong box khớp toạ độ: hai xe gần trên
+frame 13 có 172 và 72 điểm. Track 2582 (#99) ở frame 13–17 cách xe 33–49 m nên chỉ có 0–5 điểm mỗi frame; tới
+gần thì nhiều dần (frame 22: 94 điểm; cả track: 3413 điểm trên 25 frame).
+
+### Số đo các giai đoạn sau
+
+(Điền khi làm: bảng số đo của các giai đoạn 3, 4, 6, 7.)

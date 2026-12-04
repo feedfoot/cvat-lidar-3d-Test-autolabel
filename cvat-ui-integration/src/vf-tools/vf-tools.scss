@@ -1,0 +1,55 @@
+// Copyright (C) 2026 cvat-lidar-3d-autolabel contributors
+//
+// SPDX-License-Identifier: MIT
+
+// The ⋮ menu: CVAT's entries are link buttons in items without padding; ours match them.
+.ant-dropdown-menu.cvat-object-item-menu {
+    .vf-tools-menu-button {
+        display: flex;
+        align-items: center;
+
+        // Disabled link buttons take the accent colour in the dark theme and read as links.
+        &:disabled {
+            color: inherit;
+            opacity: 0.45;
+        }
+    }
+
+    > .ant-dropdown-menu-submenu > .ant-dropdown-menu-submenu-title {
+        padding: 4px 15px;
+    }
+}
+
+.vf-tools-auto-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.vf-tools-menu-shortcut {
+    margin-left: auto;
+    padding-left: 16px;
+    opacity: 0.6;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.vf-tools-auto-menu {
+    .ant-dropdown-menu {
+        max-height: 70vh;
+        overflow-y: auto;
+    }
+
+    // Themes may give every item the same text colour; dim the ones that cannot run.
+    .ant-dropdown-menu-item-disabled .vf-tools-menu-item {
+        opacity: 0.45;
+    }
+}
+
+.vf-tools-preview-summary {
+    margin-bottom: 12px;
+}
+
+.vf-tools-lines {
+    white-space: pre-line;
+}

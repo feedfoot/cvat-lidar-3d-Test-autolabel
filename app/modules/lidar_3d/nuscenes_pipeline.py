@@ -142,6 +142,9 @@ class NuScenesPipelineConfig:
     nms_bev_iou_cross: float = 0.08
     nms_bev_ios_cross: float = 0.25
     enable_sequence_tracking: bool = True
+    # Vehicles and two-wheelers: match parked objects around a fixed world anchor first,
+    # then moving ones with a constant-velocity fit (see NuScenesGlobalTracker).
+    tracker_static_first: bool = True
     max_track_age: int = 3
     static_disp_thresh_m: float = 0.80
     static_speed_thresh_mps: float = 0.45
@@ -213,6 +216,7 @@ class NuScenesPipelineConfig:
             "nms_bev_iou_cross",
             "nms_bev_ios_cross",
             "enable_sequence_tracking",
+            "tracker_static_first",
             "max_track_age",
             "static_disp_thresh_m",
             "static_speed_thresh_mps",

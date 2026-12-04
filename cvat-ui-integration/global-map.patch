@@ -1,0 +1,1427 @@
+diff --git a/cvat-ui/src/components/annotation-page/global-map/global-map-scene.ts b/cvat-ui/src/components/annotation-page/global-map/global-map-scene.ts
+new file mode 100644
+index 0000000..03248e5
+--- /dev/null
++++ b/cvat-ui/src/components/annotation-page/global-map/global-map-scene.ts
+@@ -0,0 +1,372 @@
++// Copyright (C) CVAT.ai Corporation
++//
++// SPDX-License-Identifier: MIT
++
++// Renders the global map: the stacked points of all frames, the scan of the current frame,
++// the cuboids of the current frame with their IDs, the ego position and its trajectory.
++// Playback moves a continuous time through the frames; cuboids with the same ID are
++// interpolated between frames so the motion stays smooth at any playback speed.
++
++import * as THREE from 'three';
++import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
++import { GlobalMapData, MapBox } from './map-builder';
++
++export interface MapLayers {
++    map: boolean;
++    scan: boolean;
++    boxes: boolean;
++    ids: boolean;
++    trajectory: boolean;
++}
++
++export type CameraMode = 'free' | 'ego';
++
++interface BoxView {
++    lines: THREE.LineSegments;
++    label: HTMLButtonElement;
++    box: MapBox | null;
++}
++
++const BOX_GEOMETRY = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
++
++export default class GlobalMapScene {
++    public onFrameChange: (index: number) => void = () => {};
++    public onPlayingChange: (playing: boolean) => void = () => {};
++    public onBoxActivate: (frameIndex: number, clientID: number) => void = () => {};
++
++    private renderer: THREE.WebGLRenderer;
++    private scene = new THREE.Scene();
++    private camera: THREE.PerspectiveCamera;
++    private controls: OrbitControls;
++    private mapPoints: THREE.Points;
++    private scanPoints: THREE.Points;
++    private trajectory: THREE.Line;
++    private ego: THREE.Mesh;
++    private boxes = new Map<number, BoxView>();
++    private resizeObserver: ResizeObserver;
++
++    private time = 0;
++    private shownIndex = -1;
++    private playing = false;
++    private fps = 2;
++    private lastTick = 0;
++    private frameRequest = 0;
++    private dirty = true;
++    private mode: CameraMode = 'free';
++    private layers: MapLayers = {
++        map: true, scan: false, boxes: true, ids: true, trajectory: true,
++    };
++
++    constructor(private container: HTMLElement, private labels: HTMLElement, private data: GlobalMapData) {
++        this.renderer = new THREE.WebGLRenderer({ antialias: true });
++        this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
++        this.renderer.setClearColor(0x05080d);
++        container.prepend(this.renderer.domElement);
++
++        this.camera = new THREE.PerspectiveCamera(50, 1, 0.1, 5000);
++        this.camera.up.set(0, 0, 1);
++        this.controls = new OrbitControls(this.camera, this.renderer.domElement);
++        this.controls.enableDamping = false;
++        this.controls.screenSpacePanning = true;
++        this.controls.addEventListener('change', () => this.requestRender());
++
++        const mapGeometry = new THREE.BufferGeometry();
++        mapGeometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
++        mapGeometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3));
++        // Points sized in metres, one per voxel: the map reads as a solid grid at any zoom.
++        this.mapPoints = new THREE.Points(mapGeometry, new THREE.PointsMaterial({
++            size: data.voxelSize, sizeAttenuation: true, vertexColors: true,
++        }));
++        this.scene.add(this.mapPoints);
++
++        const maxScan = data.frames.reduce((max, frame) => Math.max(max, frame.scan.length), 0);
++        const scanGeometry = new THREE.BufferGeometry();
++        scanGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(Math.max(3, maxScan)), 3));
++        this.scanPoints = new THREE.Points(scanGeometry, new THREE.PointsMaterial({
++            size: 0.18, sizeAttenuation: true, color: 0xf4f8ff,
++        }));
++        this.scanPoints.visible = false;
++        this.scene.add(this.scanPoints);
++
++        const path = data.frames.map((frame) => frame.position.clone().setZ(frame.position.z + data.groundZ + 0.05));
++        this.trajectory = new THREE.Line(
++            new THREE.BufferGeometry().setFromPoints(path.length > 1 ? path : [path[0], path[0]]),
++            new THREE.LineBasicMaterial({ color: 0xf08c2e }),
++        );
++        this.scene.add(this.trajectory);
++
++        this.ego = new THREE.Mesh(
++            new THREE.ConeGeometry(0.9, 2.4, 20),
++            new THREE.MeshBasicMaterial({ color: 0xffffff }),
++        );
++        this.scene.add(this.ego);
++
++        this.resizeObserver = new ResizeObserver(() => this.resize());
++        this.resizeObserver.observe(container);
++        this.resize();
++        this.fit();
++        this.setTime(0);
++    }
++
++    public get frameCount(): number {
++        return this.data.frames.length;
++    }
++
++    public setLayers(layers: MapLayers): void {
++        this.layers = layers;
++        this.mapPoints.visible = layers.map;
++        this.scanPoints.visible = layers.scan;
++        this.trajectory.visible = layers.trajectory;
++        this.requestRender();
++    }
++
++    public setCameraMode(mode: CameraMode): void {
++        this.mode = mode;
++        if (mode === 'ego') this.followEgo(true);
++        this.requestRender();
++    }
++
++    public setSpeed(fps: number): void {
++        this.fps = fps;
++    }
++
++    public setPlaying(playing: boolean): void {
++        if (playing && this.time >= this.frameCount - 1) this.time = 0;
++        this.playing = playing && this.frameCount > 1;
++        this.lastTick = performance.now();
++        this.onPlayingChange(this.playing);
++        this.requestRender();
++    }
++
++    public togglePlaying(): void {
++        this.setPlaying(!this.playing);
++    }
++
++    public step(delta: number): void {
++        this.setPlaying(false);
++        this.setTime(Math.round(this.time) + delta);
++    }
++
++    public setTime(time: number): void {
++        this.time = Math.min(this.frameCount - 1, Math.max(0, time));
++        const index = Math.round(this.time);
++        if (index !== this.shownIndex) {
++            this.shownIndex = index;
++            this.showScan(index);
++            this.onFrameChange(index);
++        }
++        this.requestRender();
++    }
++
++    public fit(): void {
++        const { bounds } = this.data;
++        const center = bounds.getCenter(new THREE.Vector3());
++        const size = bounds.getSize(new THREE.Vector3());
++        const radius = Math.max(20, Math.hypot(size.x, size.y) / 2);
++        center.z += this.data.groundZ;
++        // Oblique view from behind the start of the drive, about 40 degrees down.
++        const { frames } = this.data;
++        const end = frames[frames.length - 1].position;
++        const forward = new THREE.Vector2(end.x - frames[0].position.x, end.y - frames[0].position.y);
++        if (forward.lengthSq() < 1) forward.set(0, 1);
++        forward.normalize();
++        this.controls.target.copy(center);
++        this.camera.position.set(
++            center.x - forward.x * radius * 0.95,
++            center.y - forward.y * radius * 0.95,
++            center.z + radius * 0.8,
++        );
++        this.camera.far = radius * 20;
++        this.camera.updateProjectionMatrix();
++        this.controls.update();
++        this.requestRender();
++    }
++
++    public dispose(): void {
++        cancelAnimationFrame(this.frameRequest);
++        this.resizeObserver.disconnect();
++        this.controls.dispose();
++        this.scene.traverse((object) => {
++            const item = object as THREE.Mesh;
++            if (item.geometry && item.geometry !== BOX_GEOMETRY) item.geometry.dispose();
++            const material = item.material as THREE.Material | undefined;
++            material?.dispose?.();
++        });
++        this.boxes.forEach((view) => view.label.remove());
++        this.renderer.dispose();
++        this.renderer.domElement.remove();
++    }
++
++    private requestRender(): void {
++        this.dirty = true;
++        if (!this.frameRequest) {
++            this.frameRequest = requestAnimationFrame((now) => this.tick(now));
++        }
++    }
++
++    private tick(now: number): void {
++        this.frameRequest = 0;
++        if (this.playing) {
++            const dt = Math.min(0.1, (now - this.lastTick) / 1000);
++            this.lastTick = now;
++            const next = this.time + dt * this.fps;
++            if (next >= this.frameCount - 1) {
++                this.setTime(this.frameCount - 1);
++                this.setPlaying(false);
++            } else {
++                this.setTime(next);
++            }
++        }
++        if (this.dirty || this.playing) {
++            this.dirty = false;
++            this.draw();
++        }
++        if (this.playing && !this.frameRequest) {
++            this.frameRequest = requestAnimationFrame((t) => this.tick(t));
++        }
++    }
++
++    private showScan(index: number): void {
++        const { scan } = this.data.frames[index];
++        const attribute = this.scanPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
++        (attribute.array as Float32Array).set(scan);
++        attribute.needsUpdate = true;
++        this.scanPoints.geometry.setDrawRange(0, scan.length / 3);
++        this.scanPoints.geometry.computeBoundingSphere();
++    }
++
++    private egoAt(time: number): { position: THREE.Vector3; heading: number } {
++        const { frames } = this.data;
++        const i = Math.min(frames.length - 1, Math.floor(time));
++        const j = Math.min(frames.length - 1, i + 1);
++        const a = time - i;
++        const position = frames[i].position.clone().lerp(frames[j].position, a);
++        const from = frames[i === j ? Math.max(0, i - 1) : i].position;
++        const to = frames[j].position;
++        const heading = from.distanceTo(to) > 0.05 ? Math.atan2(to.y - from.y, to.x - from.x) : NaN;
++        return { position, heading };
++    }
++
++    private followEgo(snap: boolean): void {
++        const { position } = this.egoAt(this.time);
++        position.z += this.data.groundZ;
++        const delta = position.sub(this.controls.target);
++        if (!snap && delta.lengthSq() < 1e-6) return;
++        this.controls.target.add(delta);
++        this.camera.position.add(delta);
++        this.controls.update();
++    }
++
++    private interpolatedBoxes(): MapBox[] {
++        const { frames } = this.data;
++        const i = Math.floor(this.time);
++        const j = Math.min(frames.length - 1, i + 1);
++        const a = this.time - i;
++        if (i === j || a < 1e-3) return frames[i].boxes;
++        const next = new Map(frames[j].boxes.map((box) => [box.clientID, box]));
++        const result: MapBox[] = [];
++        for (const box of frames[i].boxes) {
++            const other = next.get(box.clientID);
++            if (other) {
++                next.delete(box.clientID);
++                result.push({
++                    ...box,
++                    position: box.position.clone().lerp(other.position, a),
++                    quaternion: box.quaternion.clone().slerp(other.quaternion, a),
++                    scale: box.scale.clone().lerp(other.scale, a),
++                });
++            } else if (a < 0.5) {
++                result.push(box);
++            }
++        }
++        if (a >= 0.5) next.forEach((box) => result.push(box));
++        return result;
++    }
++
++    private boxView(box: MapBox): BoxView {
++        let view = this.boxes.get(box.clientID);
++        if (!view) {
++            const lines = new THREE.LineSegments(BOX_GEOMETRY, new THREE.LineBasicMaterial({ color: box.color }));
++            this.scene.add(lines);
++            const label = document.createElement('button');
++            label.type = 'button';
++            label.className = 'cvat-global-map-id';
++            label.textContent = String(box.clientID);
++            label.style.setProperty('--gm-id-color', box.color);
++            label.setAttribute('aria-label', `Object ${box.clientID}${box.label ? `, ${box.label}` : ''}`);
++            label.title = `#${box.clientID} ${box.label} · double-click to open this frame`;
++            label.addEventListener('dblclick', () => this.onBoxActivate(this.shownIndex, box.clientID));
++            this.labels.appendChild(label);
++            view = { lines, label, box };
++            this.boxes.set(box.clientID, view);
++        }
++        view.box = box;
++        return view;
++    }
++
++    private draw(): void {
++        const { position, heading } = this.egoAt(this.time);
++        this.ego.position.copy(position);
++        this.ego.position.z += this.data.groundZ + 1.4;
++        if (!Number.isNaN(heading)) {
++            this.ego.rotation.set(0, 0, heading - Math.PI / 2);
++        }
++        if (this.mode === 'ego') this.followEgo(false);
++
++        const visible = new Set<number>();
++        if (this.layers.boxes) {
++            for (const box of this.interpolatedBoxes()) {
++                const view = this.boxView(box);
++                view.lines.position.copy(box.position);
++                view.lines.quaternion.copy(box.quaternion);
++                view.lines.scale.copy(box.scale);
++                view.lines.visible = true;
++                visible.add(box.clientID);
++            }
++        }
++
++        // IDs over the boxes, nearest first; a label that would cover one already placed is hidden.
++        const width = this.container.clientWidth;
++        const height = this.container.clientHeight;
++        const placed: [number, number, number, number][] = [];
++        const top = new THREE.Vector3();
++        const candidates: { view: BoxView; x: number; y: number; depth: number }[] = [];
++        this.boxes.forEach((view, id) => {
++            const shown = visible.has(id);
++            view.lines.visible = shown;
++            view.label.hidden = true;
++            if (!shown || !this.layers.ids || !view.box) return;
++            top.copy(view.box.position);
++            top.z += view.box.scale.z / 2 + 0.4;
++            top.project(this.camera);
++            if (top.z > 1 || top.x < -1.05 || top.x > 1.05 || top.y < -1.05 || top.y > 1.05) return;
++            candidates.push({
++                view, x: ((top.x + 1) / 2) * width, y: ((1 - top.y) / 2) * height, depth: top.z,
++            });
++        });
++        candidates.sort((a, b) => a.depth - b.depth);
++        for (const { view, x, y } of candidates) {
++            const w = view.label.offsetWidth || 28;
++            const h = view.label.offsetHeight || 18;
++            const rect: [number, number, number, number] = [x - w / 2, y - h, x + w / 2, y];
++            const overlaps = placed.some((other) => (
++                rect[0] < other[2] && rect[2] > other[0] && rect[1] < other[3] && rect[3] > other[1]
++            ));
++            if (overlaps) continue;
++            placed.push(rect);
++            view.label.hidden = false;
++            view.label.style.transform = `translate(${rect[0]}px, ${rect[1]}px)`;
++        }
++
++        this.renderer.render(this.scene, this.camera);
++    }
++
++    private resize(): void {
++        const width = Math.max(1, this.container.clientWidth);
++        const height = Math.max(1, this.container.clientHeight);
++        this.renderer.setSize(width, height);
++        this.camera.aspect = width / height;
++        this.camera.updateProjectionMatrix();
++        this.requestRender();
++    }
++}
+diff --git a/cvat-ui/src/components/annotation-page/global-map/global-map.tsx b/cvat-ui/src/components/annotation-page/global-map/global-map.tsx
+new file mode 100644
+index 0000000..7edfd6e
+--- /dev/null
++++ b/cvat-ui/src/components/annotation-page/global-map/global-map.tsx
+@@ -0,0 +1,322 @@
++// Copyright (C) CVAT.ai Corporation
++//
++// SPDX-License-Identifier: MIT
++
++import './styles.scss';
++import React, {
++    useCallback, useEffect, useLayoutEffect, useRef, useState,
++} from 'react';
++import { createPortal } from 'react-dom';
++import { useDispatch, useSelector } from 'react-redux';
++import Button from 'antd/lib/button';
++import Checkbox from 'antd/lib/checkbox';
++import Popover from 'antd/lib/popover';
++import Progress from 'antd/lib/progress';
++import Segmented from 'antd/lib/segmented';
++import Select from 'antd/lib/select';
++import Slider from 'antd/lib/slider';
++import {
++    AimOutlined, AppstoreOutlined, CaretRightOutlined, CloseOutlined, PauseOutlined,
++    StepBackwardOutlined, StepForwardOutlined,
++} from '@ant-design/icons';
++
++import { CombinedState } from 'reducers';
++import { Job } from 'cvat-core-wrapper';
++import { activateObject, changeFrameAsync } from 'actions/annotation-actions';
++import { buildGlobalMap, BuildProgress, GlobalMapData } from './map-builder';
++import GlobalMapScene, { CameraMode, MapLayers } from './global-map-scene';
++
++interface Props {
++    jobInstance: Job;
++    onClose(): void;
++}
++
++const LAYER_NAMES: [keyof MapLayers, string][] = [
++    ['map', 'Stacked points'],
++    ['scan', 'Current scan'],
++    ['boxes', 'Boxes'],
++    ['ids', 'IDs'],
++    ['trajectory', 'Trajectory'],
++];
++
++const SPEEDS = [1, 2, 5, 10];
++
++function GlobalMap(props: Props): JSX.Element {
++    const { jobInstance, onClose } = props;
++    const dispatch = useDispatch();
++    const currentFrame = useSelector((state: CombinedState) => state.annotation.player.frame.number);
++
++    const rootRef = useRef<HTMLDivElement>(null);
++    const viewportRef = useRef<HTMLDivElement>(null);
++    const labelsRef = useRef<HTMLDivElement>(null);
++    const sceneRef = useRef<GlobalMapScene | null>(null);
++
++    const [top, setTop] = useState(0);
++    const [progress, setProgress] = useState<BuildProgress>({ stage: 'loading', done: 0, total: 1 });
++    const [error, setError] = useState<string | null>(null);
++    const [data, setData] = useState<GlobalMapData | null>(null);
++    const [index, setIndex] = useState(0);
++    const [playing, setPlaying] = useState(false);
++    const [speed, setSpeed] = useState(2);
++    const [mode, setMode] = useState<CameraMode>('free');
++    const [layers, setLayers] = useState<MapLayers>({
++        map: true, scan: false, boxes: true, ids: true, trajectory: true,
++    });
++
++    // Sit under the annotation header, whatever its height.
++    useLayoutEffect(() => {
++        const measure = (): void => {
++            const header = document.querySelector('.cvat-annotation-header');
++            setTop(header ? Math.round(header.getBoundingClientRect().bottom) : 0);
++        };
++        measure();
++        window.addEventListener('resize', measure);
++        rootRef.current?.focus();
++        return () => window.removeEventListener('resize', measure);
++    }, []);
++
++    useEffect(() => {
++        let cancelled = false;
++        buildGlobalMap(jobInstance, setProgress, () => cancelled)
++            .then((result) => { if (!cancelled && result) setData(result); })
++            .catch((reason: unknown) => {
++                if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason));
++            });
++        return () => { cancelled = true; };
++    }, [jobInstance]);
++
++    const close = useCallback((goTo?: { index: number; clientID?: number }) => {
++        const scene = sceneRef.current;
++        const target = goTo ?? (scene && data ? { index: Math.round(index) } : null);
++        onClose();
++        if (target && data) {
++            const frame = data.frames[target.index]?.frame;
++            if (frame !== undefined && frame !== currentFrame) {
++                Promise.resolve(dispatch(changeFrameAsync(frame) as any)).then(() => {
++                    if (target.clientID !== undefined) dispatch(activateObject(target.clientID, null, null) as any);
++                });
++            } else if (target.clientID !== undefined) {
++                dispatch(activateObject(target.clientID, null, null) as any);
++            }
++        }
++    }, [data, index, currentFrame, onClose]);
++
++    const closeRef = useRef(close);
++    closeRef.current = close;
++
++    useEffect(() => {
++        if (!data || !viewportRef.current || !labelsRef.current) return undefined;
++        const scene = new GlobalMapScene(viewportRef.current, labelsRef.current, data);
++        scene.onFrameChange = setIndex;
++        scene.onPlayingChange = setPlaying;
++        scene.onBoxActivate = (frameIndex, clientID) => closeRef.current({ index: frameIndex, clientID });
++        const start = data.frames.findIndex((item) => item.frame === currentFrame);
++        scene.setTime(Math.max(0, start));
++        sceneRef.current = scene;
++        return () => {
++            sceneRef.current = null;
++            scene.dispose();
++        };
++    }, [data]);
++
++    useEffect(() => { sceneRef.current?.setLayers(layers); }, [layers, data]);
++    useEffect(() => { sceneRef.current?.setCameraMode(mode); }, [mode, data]);
++    useEffect(() => { sceneRef.current?.setSpeed(speed); }, [speed, data]);
++
++    // Keys pressed inside the map stay in the map: CVAT shortcuts would change the frame under it.
++    // Portalled parts (layers popover, speed list) are stopped on the body before CVAT sees them.
++    useEffect(() => {
++        const onPortalKey = (event: KeyboardEvent): void => {
++            if ((event.target as HTMLElement | null)?.closest('.cvat-global-map-popover, .cvat-global-map-speed')) {
++                event.stopPropagation();
++            }
++        };
++        document.body.addEventListener('keydown', onPortalKey);
++        return () => document.body.removeEventListener('keydown', onPortalKey);
++    }, []);
++
++    const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
++        event.stopPropagation();
++        const scene = sceneRef.current;
++        const target = event.target as HTMLElement;
++        if (event.key === 'Escape') {
++            if (!target.closest('.ant-select-open')) close();
++            return;
++        }
++        const control = target.closest('button, input, textarea, .ant-slider, .ant-select, .ant-segmented');
++        if (!scene || control) return;
++        if (event.key === ' ') {
++            event.preventDefault();
++            scene.togglePlaying();
++        } else if (event.key === 'ArrowRight' || event.key === 'f') {
++            scene.step(1);
++        } else if (event.key === 'ArrowLeft' || event.key === 'd') {
++            scene.step(-1);
++        }
++    };
++
++    const frames = data?.frames ?? [];
++    const shownFrame = frames[index]?.frame ?? currentFrame;
++    const boxCount = frames[index]?.boxes.length ?? 0;
++    const layerCount = Object.values(layers).filter(Boolean).length;
++
++    const layersPanel = (
++        <div className='cvat-global-map-layers'>
++            {LAYER_NAMES.map(([key, name]) => (
++                <Checkbox
++                    key={key}
++                    checked={layers[key]}
++                    onChange={(event) => setLayers((prev) => ({ ...prev, [key]: event.target.checked }))}
++                >
++                    {name}
++                </Checkbox>
++            ))}
++        </div>
++    );
++
++    return createPortal((
++        <div
++            ref={rootRef}
++            className='cvat-global-map'
++            style={{ top }}
++            role='dialog'
++            aria-label='Global map'
++            tabIndex={-1}
++            onKeyDown={onKeyDown}
++        >
++            <div className='cvat-global-map-header'>
++                <div className='cvat-global-map-summary'>
++                    <span className='cvat-global-map-title'>Map</span>
++                    {data ? (
++                        <>
++                            <span className='cvat-global-map-muted'>
++                                {`F#${frames[0].frame}–${frames[frames.length - 1].frame}`}
++                            </span>
++                            <span>{`F#${shownFrame}`}</span>
++                            <span className='cvat-global-map-muted'>
++                                {`· ${frames.length} frame(s) · ${data.voxelCount.toLocaleString()} voxel(s) · ${boxCount} box(es)`}
++                            </span>
++                            <span
++                                className='cvat-global-map-pose'
++                                title={data.poseSource === 'header' ?
++                                    'Frames placed with the poses stored in the point cloud files' :
++                                    'No poses in the point cloud files: frames aligned to each other from the points'}
++                            >
++                                {data.poseSource === 'header' ? 'Poses from files' : 'Poses estimated'}
++                            </span>
++                        </>
++                    ) : (
++                        <span className='cvat-global-map-muted'>
++                            {error ? 'Could not build the map' : `Loading frame ${progress.done + 1} of ${progress.total}…`}
++                        </span>
++                    )}
++                </div>
++                <div className='cvat-global-map-tools'>
++                    <Popover
++                        trigger='click'
++                        placement='bottomRight'
++                        content={layersPanel}
++                        overlayClassName='cvat-global-map-popover'
++                    >
++                        <Button size='small' icon={<AppstoreOutlined />} disabled={!data}>
++                            {`Layers (${layerCount})`}
++                        </Button>
++                    </Popover>
++                    <Segmented
++                        size='small'
++                        value={mode}
++                        disabled={!data}
++                        onChange={(value) => setMode(value as CameraMode)}
++                        options={[{ label: 'Free', value: 'free' }, { label: 'Ego', value: 'ego' }]}
++                    />
++                    <Button size='small' icon={<AimOutlined />} disabled={!data} onClick={() => sceneRef.current?.fit()}>
++                        Fit
++                    </Button>
++                    <Button
++                        size='small'
++                        type='text'
++                        icon={<CloseOutlined />}
++                        aria-label='Close global map'
++                        title='Close (Esc). CVAT moves to the frame shown here.'
++                        onClick={() => close()}
++                    />
++                </div>
++            </div>
++
++            <div ref={viewportRef} className='cvat-global-map-viewport'>
++                <div ref={labelsRef} className='cvat-global-map-labels' />
++                {!data && (
++                    <div className='cvat-global-map-status' role='status'>
++                        {error ? (
++                            <>
++                                <p>{`Could not build the map: ${error}`}</p>
++                                <Button onClick={() => close()}>Close</Button>
++                            </>
++                        ) : (
++                            <>
++                                <p>Stacking the points of every frame</p>
++                                <Progress
++                                    percent={Math.round((progress.done / Math.max(1, progress.total)) * 100)}
++                                    size='small'
++                                    showInfo={false}
++                                />
++                            </>
++                        )}
++                    </div>
++                )}
++            </div>
++
++            <div className='cvat-global-map-player'>
++                <Button
++                    size='small'
++                    type='text'
++                    icon={<StepBackwardOutlined />}
++                    aria-label='Previous frame'
++                    disabled={!data || index === 0}
++                    onClick={() => sceneRef.current?.step(-1)}
++                />
++                <Button
++                    size='small'
++                    type='primary'
++                    shape='circle'
++                    icon={playing ? <PauseOutlined /> : <CaretRightOutlined />}
++                    aria-label={playing ? 'Pause' : 'Play'}
++                    disabled={!data || frames.length < 2}
++                    onClick={() => sceneRef.current?.togglePlaying()}
++                />
++                <Button
++                    size='small'
++                    type='text'
++                    icon={<StepForwardOutlined />}
++                    aria-label='Next frame'
++                    disabled={!data || index >= frames.length - 1}
++                    onClick={() => sceneRef.current?.step(1)}
++                />
++                <Slider
++                    className='cvat-global-map-slider'
++                    min={0}
++                    max={Math.max(0, frames.length - 1)}
++                    value={index}
++                    disabled={!data}
++                    tooltip={{ formatter: (value) => `F#${frames[value ?? 0]?.frame ?? ''}` }}
++                    onChange={(value: number) => {
++                        sceneRef.current?.setPlaying(false);
++                        sceneRef.current?.setTime(value);
++                    }}
++                />
++                <span className='cvat-global-map-frame'>{`${index + 1} / ${Math.max(1, frames.length)}`}</span>
++                <Select
++                    size='small'
++                    value={speed}
++                    disabled={!data}
++                    onChange={setSpeed}
++                    aria-label='Playback speed'
++                    popupClassName='cvat-global-map-speed'
++                    options={SPEEDS.map((value) => ({ value, label: `${value} fps` }))}
++                />
++            </div>
++        </div>
++    ), document.body);
++}
++
++export default React.memo(GlobalMap);
+diff --git a/cvat-ui/src/components/annotation-page/global-map/map-builder.ts b/cvat-ui/src/components/annotation-page/global-map/map-builder.ts
+new file mode 100644
+index 0000000..768fcb3
+--- /dev/null
++++ b/cvat-ui/src/components/annotation-page/global-map/map-builder.ts
+@@ -0,0 +1,489 @@
++// Copyright (C) CVAT.ai Corporation
++//
++// SPDX-License-Identifier: MIT
++
++// Builds the data of the global map: every frame of the job is placed in one world frame
++// and its points are stacked into a voxel map. The pose of a frame comes from its PCD header
++// when the header carries one (``# NUSCENES_POSE:``, ``# POSE:`` or ``# LIDAR_TO_WORLD:``, 16
++// numbers, row-major LiDAR -> world). Without poses the frames are aligned to each other by
++// scan-to-map ICP on the non-ground points (x, y and yaw only: the sensor stays level).
++
++import * as THREE from 'three';
++import { PCDLoader } from 'three/examples/jsm/loaders/PCDLoader';
++import { Job, ObjectState, ShapeType } from 'cvat-core-wrapper';
++
++export interface MapBox {
++    clientID: number;
++    label: string;
++    color: string;
++    position: THREE.Vector3;
++    quaternion: THREE.Quaternion;
++    scale: THREE.Vector3;
++}
++
++export interface MapFrame {
++    frame: number;
++    pose: THREE.Matrix4;
++    position: THREE.Vector3;
++    scan: Float32Array;
++    boxes: MapBox[];
++}
++
++export type PoseSource = 'header' | 'estimated';
++
++export interface GlobalMapData {
++    frames: MapFrame[];
++    positions: Float32Array;
++    colors: Float32Array;
++    voxelCount: number;
++    voxelSize: number;
++    poseSource: PoseSource;
++    groundZ: number;
++    bounds: THREE.Box3;
++}
++
++export interface BuildProgress {
++    stage: 'loading' | 'done';
++    done: number;
++    total: number;
++}
++
++const POSE_LINE = /^#\s*(?:NUSCENES_POSE|POSE|LIDAR_TO_WORLD)\s*:?\s*(.+)$/m;
++const MAP_VOXEL = 0.2;
++// Points further than this from the sensor are sparse and noisy; the map keeps the near field.
++const MAP_RANGE = 60;
++const SCAN_VOXEL = 0.25;
++const ICP_VOXEL = 0.4;
++
++function headerOf(buffer: ArrayBuffer): string {
++    const text = new TextDecoder('latin1').decode(new Uint8Array(buffer, 0, Math.min(32768, buffer.byteLength)));
++    const end = text.indexOf('\nDATA');
++    return end >= 0 ? text.slice(0, end) : text;
++}
++
++function poseFromHeader(header: string): THREE.Matrix4 | null {
++    const match = header.match(POSE_LINE);
++    if (!match) return null;
++    const values = match[1].trim().split(/[\s,]+/).map(Number).filter((v) => Number.isFinite(v));
++    if (values.length < 16) return null;
++    // Matrix4.set takes row-major values.
++    return new THREE.Matrix4().set(...(values.slice(0, 16) as [
++        number, number, number, number, number, number, number, number,
++        number, number, number, number, number, number, number, number,
++    ]));
++}
++
++function finitePositions(points: THREE.Points): Float32Array {
++    const source = points.geometry.getAttribute('position').array as Float32Array;
++    const out = new Float32Array(source.length);
++    let n = 0;
++    for (let i = 0; i < source.length; i += 3) {
++        const x = source[i];
++        const y = source[i + 1];
++        const z = source[i + 2];
++        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && (x !== 0 || y !== 0 || z !== 0)) {
++            out[n++] = x;
++            out[n++] = y;
++            out[n++] = z;
++        }
++    }
++    points.geometry.dispose();
++    return out.subarray(0, n);
++}
++
++// Integer key of a voxel; exact for |index| < 2^17 in x, y and < 2^11 in z.
++function voxelKey(ix: number, iy: number, iz: number): number {
++    return (((ix + 131072) * 262144) + (iy + 131072)) * 4096 + (iz + 2048);
++}
++
++function downsample(points: Float32Array, size: number, keep?: (x: number, y: number, z: number) => boolean): Float32Array {
++    const seen = new Set<number>();
++    const out: number[] = [];
++    for (let i = 0; i < points.length; i += 3) {
++        const x = points[i];
++        const y = points[i + 1];
++        const z = points[i + 2];
++        if (keep && !keep(x, y, z)) continue;
++        const key = voxelKey(Math.floor(x / size), Math.floor(y / size), Math.floor(z / size));
++        if (!seen.has(key)) {
++            seen.add(key);
++            out.push(x, y, z);
++        }
++    }
++    return new Float32Array(out);
++}
++
++function estimateGroundZ(points: Float32Array): number {
++    const zs: number[] = [];
++    const stride = Math.max(1, Math.floor(points.length / 3 / 20000)) * 3;
++    for (let i = 0; i < points.length; i += stride) {
++        const r = Math.hypot(points[i], points[i + 1]);
++        if (r > 3 && r < 30) zs.push(points[i + 2]);
++    }
++    if (!zs.length) return 0;
++    zs.sort((a, b) => a - b);
++    return zs[Math.floor(zs.length * 0.05)];
++}
++
++function transformPoints(points: Float32Array, pose: THREE.Matrix4): Float32Array {
++    const e = pose.elements;
++    const out = new Float32Array(points.length);
++    for (let i = 0; i < points.length; i += 3) {
++        const x = points[i];
++        const y = points[i + 1];
++        const z = points[i + 2];
++        out[i] = e[0] * x + e[4] * y + e[8] * z + e[12];
++        out[i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
++        out[i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
++    }
++    return out;
++}
++
++// ---- Registration ---------------------------------------------------------------------------
++
++// Planar motion (x, y, yaw) plus a height offset for slopes.
++interface Pose2D { x: number; y: number; z: number; yaw: number; }
++
++class PointGrid {
++    private cells = new Map<number, number[]>();
++
++    constructor(private points: Float32Array, private cell: number) {
++        for (let i = 0; i < points.length; i += 3) {
++            const key = voxelKey(
++                Math.floor(points[i] / cell), Math.floor(points[i + 1] / cell), Math.floor(points[i + 2] / cell),
++            );
++            const list = this.cells.get(key);
++            if (list) list.push(i); else this.cells.set(key, [i]);
++        }
++    }
++
++    // Index of the nearest point within the cell size, or -1. Writes the squared distance to out[0].
++    nearest(x: number, y: number, z: number, out: Float64Array): number {
++        const ix = Math.floor(x / this.cell);
++        const iy = Math.floor(y / this.cell);
++        const iz = Math.floor(z / this.cell);
++        let best = -1;
++        let bestD = this.cell * this.cell;
++        for (let dx = -1; dx <= 1; dx++) {
++            for (let dy = -1; dy <= 1; dy++) {
++                for (let dz = -1; dz <= 1; dz++) {
++                    const list = this.cells.get(voxelKey(ix + dx, iy + dy, iz + dz));
++                    if (!list) continue;
++                    for (const j of list) {
++                        const ex = this.points[j] - x;
++                        const ey = this.points[j + 1] - y;
++                        const ez = this.points[j + 2] - z;
++                        const d = ex * ex + ey * ey + ez * ez;
++                        if (d < bestD) {
++                            bestD = d;
++                            best = j;
++                        }
++                    }
++                }
++            }
++        }
++        out[0] = bestD;
++        return best;
++    }
++}
++
++function icp(
++    source: Float32Array, target: Float32Array, start: Pose2D, schedule: number[], grids: Map<number, PointGrid>,
++): { pose: Pose2D; score: number } {
++    let pose = { ...start };
++    let score = Infinity;
++    const dist = new Float64Array(1);
++    for (const maxD of schedule) {
++        let grid = grids.get(maxD);
++        if (!grid) {
++            grid = new PointGrid(target, maxD);
++            grids.set(maxD, grid);
++        }
++        const c = Math.cos(pose.yaw);
++        const s = Math.sin(pose.yaw);
++        let n = 0;
++        let sx = 0; let sy = 0; let qx = 0; let qy = 0; let dz = 0;
++        let sxx = 0; let sxy = 0; let syx = 0; let syy = 0;
++        let cost = 0;
++        const pairs: number[] = [];
++        for (let i = 0; i < source.length; i += 3) {
++            const px = source[i];
++            const py = source[i + 1];
++            const wx = c * px - s * py + pose.x;
++            const wy = s * px + c * py + pose.y;
++            const j = grid.nearest(wx, wy, source[i + 2] + pose.z, dist);
++            if (j < 0) {
++                cost += maxD * maxD;
++                continue;
++            }
++            cost += dist[0];
++            pairs.push(i, j);
++        }
++        score = cost / Math.max(1, source.length / 3);
++        if (pairs.length < 30) break;
++        for (let k = 0; k < pairs.length; k += 2) {
++            sx += source[pairs[k]]; sy += source[pairs[k] + 1];
++            qx += target[pairs[k + 1]]; qy += target[pairs[k + 1] + 1];
++            dz += target[pairs[k + 1] + 2] - source[pairs[k] + 2];
++            n++;
++        }
++        sx /= n; sy /= n; qx /= n; qy /= n; dz /= n;
++        for (let k = 0; k < pairs.length; k += 2) {
++            const ax = source[pairs[k]] - sx;
++            const ay = source[pairs[k] + 1] - sy;
++            const bx = target[pairs[k + 1]] - qx;
++            const by = target[pairs[k + 1] + 1] - qy;
++            sxx += ax * bx; sxy += ax * by; syx += ay * bx; syy += ay * by;
++        }
++        const yaw = Math.atan2(sxy - syx, sxx + syy);
++        const cy = Math.cos(yaw);
++        const sn = Math.sin(yaw);
++        pose = {
++            x: qx - (cy * sx - sn * sy), y: qy - (sn * sx + cy * sy), z: dz, yaw,
++        };
++    }
++    return { pose, score };
++}
++
++function compose2D(a: Pose2D, b: Pose2D): Pose2D {
++    const c = Math.cos(a.yaw);
++    const s = Math.sin(a.yaw);
++    return {
++        x: a.x + c * b.x - s * b.y, y: a.y + s * b.x + c * b.y, z: a.z + b.z, yaw: a.yaw + b.yaw,
++    };
++}
++
++function relative2D(a: Pose2D, b: Pose2D): Pose2D {
++    const c = Math.cos(a.yaw);
++    const s = Math.sin(a.yaw);
++    const dx = b.x - a.x;
++    const dy = b.y - a.y;
++    return {
++        x: c * dx + s * dy, y: -s * dx + c * dy, z: b.z - a.z, yaw: b.yaw - a.yaw,
++    };
++}
++
++function matrixOf(pose: Pose2D): THREE.Matrix4 {
++    return new THREE.Matrix4().makeRotationZ(pose.yaw).setPosition(pose.x, pose.y, pose.z);
++}
++
++class Registration {
++    private poses: Pose2D[] = [];
++    private recent: Float32Array[] = [];
++
++    register(points: Float32Array, groundZ: number): THREE.Matrix4 {
++        const features = downsample(points, ICP_VOXEL, (x, y, z) => {
++            const r = Math.hypot(x, y);
++            return r > 2.5 && r < 60 && z > groundZ + 0.3 && z < groundZ + 6;
++        });
++        let pose: Pose2D = {
++            x: 0, y: 0, z: 0, yaw: 0,
++        };
++        const k = this.poses.length;
++        if (k > 0 && features.length > 90) {
++            const target = this.mergedTarget();
++            const grids = new Map<number, PointGrid>();
++            const last = this.poses[k - 1];
++            const guess = k > 1 ? compose2D(last, relative2D(this.poses[k - 2], last)) : last;
++            const steps = k > 1 ? [-3, 0, 3] : [-9, -6, -3, 0, 3, 6, 9];
++            let best = { pose: guess, score: Infinity };
++            for (const dx of steps) {
++                for (const dy of steps) {
++                    const start = { ...guess, x: guess.x + dx, y: guess.y + dy };
++                    const result = icp(features, target, start, [2.5, 2.5, 2, 2, 1.5, 1.5], grids);
++                    if (result.score < best.score) best = result;
++                }
++            }
++            if (k > 1) {
++                const still = icp(features, target, last, [2.5, 2.5, 2, 2, 1.5, 1.5], grids);
++                if (still.score < best.score) best = still;
++            }
++            pose = icp(features, target, best.pose, [1.5, 1.5, 1, 1, 1, 0.75, 0.75, 0.5, 0.5, 0.5], grids).pose;
++        } else if (k > 0) {
++            pose = this.poses[k - 1];
++        }
++        this.poses.push(pose);
++        const matrix = matrixOf(pose);
++        this.recent.push(transformPoints(features, matrix));
++        if (this.recent.length > 3) this.recent.shift();
++        return matrix;
++    }
++
++    private mergedTarget(): Float32Array {
++        const total = this.recent.reduce((sum, item) => sum + item.length, 0);
++        const merged = new Float32Array(total);
++        let offset = 0;
++        for (const item of this.recent) {
++            merged.set(item, offset);
++            offset += item.length;
++        }
++        return merged;
++    }
++}
++
++// ---- Annotations ----------------------------------------------------------------------------
++
++function boxesOf(states: ObjectState[], pose: THREE.Matrix4): MapBox[] {
++    const boxes: MapBox[] = [];
++    const local = new THREE.Matrix4();
++    const world = new THREE.Matrix4();
++    for (const state of states) {
++        if (state.shapeType !== ShapeType.CUBOID || state.outside || state.hidden) continue;
++        const p = state.points as number[];
++        if (!Array.isArray(p) || p.length < 9) continue;
++        local.compose(
++            new THREE.Vector3(p[0], p[1], p[2]),
++            new THREE.Quaternion().setFromEuler(new THREE.Euler(p[3], p[4], p[5], 'XYZ')),
++            new THREE.Vector3(1, 1, 1),
++        );
++        world.multiplyMatrices(pose, local);
++        const position = new THREE.Vector3();
++        const quaternion = new THREE.Quaternion();
++        world.decompose(position, quaternion, new THREE.Vector3());
++        boxes.push({
++            clientID: state.clientID as number,
++            label: state.label?.name ?? '',
++            color: state.label?.color || state.color || '#ff4d4f',
++            position,
++            quaternion,
++            scale: new THREE.Vector3(p[6], p[7], p[8]),
++        });
++    }
++    return boxes;
++}
++
++// ---- Map colours ----------------------------------------------------------------------------
++
++// Height above the ground: road in teal, kerbs and cars in cyan, walls and trees in sand.
++const RAMP: [number, number, number][] = [
++    [0.10, 0.33, 0.45],
++    [0.16, 0.50, 0.62],
++    [0.33, 0.72, 0.80],
++    [0.72, 0.74, 0.55],
++    [0.93, 0.82, 0.45],
++];
++
++function heightColor(t: number, out: number[]): void {
++    const v = Math.min(1, Math.max(0, t)) * (RAMP.length - 1);
++    const i = Math.min(RAMP.length - 2, Math.floor(v));
++    const f = v - i;
++    for (let c = 0; c < 3; c++) out[c] = RAMP[i][c] + (RAMP[i + 1][c] - RAMP[i][c]) * f;
++}
++
++// ---- Build ----------------------------------------------------------------------------------
++
++export async function buildGlobalMap(
++    job: Job,
++    onProgress: (progress: BuildProgress) => void,
++    isCancelled: () => boolean,
++): Promise<GlobalMapData | null> {
++    const loader = new PCDLoader();
++    const start = job.startFrame;
++    const stop = job.stopFrame;
++    const total = stop - start + 1;
++
++    const frames: MapFrame[] = [];
++    // Voxel -> number of frames that saw it. A voxel seen by one frame only is noise or a moving object.
++    const mapHits = new Map<number, number>();
++    // Ground voxels are kept whatever their count: scan rings on the road move from frame to frame.
++    const groundKeys = new Set<number>();
++    const registration = new Registration();
++    let firstHeaderPose: THREE.Matrix4 | null = null;
++    let poseSource: PoseSource | null = null;
++    let groundZ = 0;
++
++    for (let frame = start; frame <= stop; frame++) {
++        if (isCancelled()) return null;
++        onProgress({ stage: 'loading', done: frame - start, total });
++
++        const frameData = await job.frames.get(frame);
++        const { imageData } = await frameData.data();
++        const buffer = await (imageData as Blob).arrayBuffer();
++        const header = headerOf(buffer);
++        const raw = finitePositions(loader.parse(buffer));
++
++        const headerPose = poseFromHeader(header);
++        if (poseSource === null) poseSource = headerPose ? 'header' : 'estimated';
++        const frameGround = estimateGroundZ(raw);
++        if (frame === start) groundZ = frameGround;
++
++        let pose: THREE.Matrix4;
++        if (poseSource === 'header' && headerPose) {
++            if (!firstHeaderPose) firstHeaderPose = headerPose.clone().invert();
++            pose = new THREE.Matrix4().multiplyMatrices(firstHeaderPose, headerPose);
++        } else {
++            pose = registration.register(raw, frameGround);
++        }
++
++        const world = transformPoints(raw, pose);
++        const seen = new Set<number>();
++        for (let i = 0; i < world.length; i += 3) {
++            if (Math.hypot(raw[i], raw[i + 1]) > MAP_RANGE) continue;
++            const key = voxelKey(
++                Math.floor(world[i] / MAP_VOXEL),
++                Math.floor(world[i + 1] / MAP_VOXEL),
++                Math.floor(world[i + 2] / MAP_VOXEL),
++            );
++            if (!seen.has(key)) {
++                seen.add(key);
++                mapHits.set(key, (mapHits.get(key) ?? 0) + 1);
++                if (raw[i + 2] < frameGround + 0.25) groundKeys.add(key);
++            }
++        }
++
++        const states = await job.annotations.get(frame, false, []);
++        frames.push({
++            frame,
++            pose,
++            position: new THREE.Vector3().setFromMatrixPosition(pose),
++            scan: downsample(world, SCAN_VOXEL),
++            boxes: boxesOf(states, pose),
++        });
++
++        // Let the browser paint the progress between frames.
++        await new Promise((resolve) => { setTimeout(resolve, 0); });
++    }
++
++    const minHits = frames.length >= 3 ? 2 : 1;
++    let kept = 0;
++    const keep = (hits: number, key: number): boolean => hits >= minHits || groundKeys.has(key);
++    mapHits.forEach((hits, key) => { if (keep(hits, key)) kept++; });
++    const positions = new Float32Array(kept * 3);
++    const colors = new Float32Array(kept * 3);
++    const rgb = [0, 0, 0];
++    let n = 0;
++    // Decode the voxel key back to its centre, so the map reads as a regular grid.
++    mapHits.forEach((hits, key) => {
++        if (!keep(hits, key)) return;
++        const iz = (key % 4096) - 2048;
++        const rest = Math.floor(key / 4096);
++        const iy = (rest % 262144) - 131072;
++        const ix = Math.floor(rest / 262144) - 131072;
++        const z = (iz + 0.5) * MAP_VOXEL;
++        positions[n] = (ix + 0.5) * MAP_VOXEL;
++        positions[n + 1] = (iy + 0.5) * MAP_VOXEL;
++        positions[n + 2] = z;
++        heightColor((z - groundZ + 0.2) / 6, rgb);
++        colors[n] = rgb[0];
++        colors[n + 1] = rgb[1];
++        colors[n + 2] = rgb[2];
++        n += 3;
++    });
++
++    // Frame the drive, not the stray far points: the trajectory plus a margin.
++    const bounds = new THREE.Box3();
++    frames.forEach((item) => bounds.expandByPoint(item.position));
++    bounds.expandByVector(new THREE.Vector3(25, 25, 0));
++
++    onProgress({ stage: 'done', done: total, total });
++    return {
++        frames,
++        positions,
++        colors,
++        voxelCount: kept,
++        voxelSize: MAP_VOXEL,
++        poseSource: poseSource ?? 'estimated',
++        groundZ,
++        bounds,
++    };
++}
+diff --git a/cvat-ui/src/components/annotation-page/global-map/styles.scss b/cvat-ui/src/components/annotation-page/global-map/styles.scss
+new file mode 100644
+index 0000000..726873b
+--- /dev/null
++++ b/cvat-ui/src/components/annotation-page/global-map/styles.scss
+@@ -0,0 +1,168 @@
++// Copyright (C) CVAT.ai Corporation
++//
++// SPDX-License-Identifier: MIT
++
++.cvat-global-map {
++    position: fixed;
++    inset: 0;
++    z-index: 1010; // above the 3D canvas controls, below antd popups (1030+)
++    display: flex;
++    flex-direction: column;
++    background: #05080d;
++    outline: none;
++    animation: cvat-global-map-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
++}
++
++@keyframes cvat-global-map-in {
++    from { opacity: 0; }
++}
++
++@media (prefers-reduced-motion: reduce) {
++    .cvat-global-map { animation: none; }
++}
++
++.cvat-global-map-header,
++.cvat-global-map-player {
++    display: flex;
++    align-items: center;
++    gap: 8px;
++    padding: 6px 12px;
++    background: var(--lg-card, #fff);
++    color: var(--lg-ink, rgba(0, 0, 0, 88%));
++    border-bottom: 1px solid var(--lg-line, rgba(0, 0, 0, 8%));
++    font-size: 13px;
++    font-variant-numeric: tabular-nums;
++}
++
++.cvat-global-map-header {
++    justify-content: space-between;
++    min-height: 40px;
++}
++
++.cvat-global-map-player {
++    border-top: 1px solid var(--lg-line, rgba(0, 0, 0, 8%));
++    border-bottom: none;
++}
++
++.cvat-global-map-summary {
++    display: flex;
++    align-items: baseline;
++    gap: 8px;
++    min-width: 0;
++    white-space: nowrap;
++    overflow: hidden;
++    text-overflow: ellipsis;
++}
++
++.cvat-global-map-title {
++    font-weight: 600;
++}
++
++.cvat-global-map-muted {
++    color: var(--lg-ink-2, rgba(0, 0, 0, 55%));
++}
++
++.cvat-global-map-pose {
++    padding: 0 8px;
++    border-radius: 999px;
++    background: var(--lg-hover, rgba(0, 0, 0, 5%));
++    color: var(--lg-ink-2, rgba(0, 0, 0, 65%));
++    font-size: 12px;
++    line-height: 20px;
++}
++
++.cvat-global-map-tools {
++    display: flex;
++    align-items: center;
++    gap: 8px;
++    flex: none;
++}
++
++.cvat-global-map-layers {
++    display: flex;
++    flex-direction: column;
++    gap: 6px;
++    min-width: 160px;
++
++    .ant-checkbox-wrapper {
++        margin-inline-start: 0;
++    }
++}
++
++.cvat-global-map-viewport {
++    position: relative;
++    flex: 1 1 auto;
++    min-height: 0;
++    overflow: hidden;
++
++    > canvas {
++        display: block;
++        width: 100%;
++        height: 100%;
++    }
++}
++
++.cvat-global-map-labels {
++    position: absolute;
++    inset: 0;
++    pointer-events: none;
++}
++
++.cvat-global-map-id {
++    position: absolute;
++    top: 0;
++    left: 0;
++    padding: 0 6px;
++    border: 1.5px solid var(--gm-id-color, #ff4d4f);
++    border-radius: 6px;
++    background: rgba(8, 12, 18, 85%);
++    color: #fff;
++    font-size: 11px;
++    font-weight: 600;
++    line-height: 16px;
++    font-variant-numeric: tabular-nums;
++    white-space: nowrap;
++    cursor: pointer;
++    pointer-events: auto;
++    will-change: transform;
++
++    &:hover {
++        background: var(--gm-id-color, #ff4d4f);
++    }
++
++    &:focus-visible {
++        outline: 2px solid #fff;
++        outline-offset: 1px;
++    }
++}
++
++.cvat-global-map-status {
++    position: absolute;
++    inset: 0;
++    display: flex;
++    flex-direction: column;
++    align-items: center;
++    justify-content: center;
++    gap: 8px;
++    color: rgba(255, 255, 255, 85%);
++
++    p {
++        margin: 0;
++    }
++
++    .ant-progress {
++        width: 240px;
++    }
++}
++
++.cvat-global-map-slider {
++    flex: 1 1 auto;
++    margin: 0 8px;
++}
++
++.cvat-global-map-frame {
++    flex: none;
++    min-width: 64px;
++    text-align: end;
++    color: var(--lg-ink-2, rgba(0, 0, 0, 55%));
++}
+diff --git a/cvat-ui/src/components/annotation-page/top-bar/right-group.tsx b/cvat-ui/src/components/annotation-page/top-bar/right-group.tsx
+index ffbe0b4..8a0f6cf 100644
+--- a/cvat-ui/src/components/annotation-page/top-bar/right-group.tsx
++++ b/cvat-ui/src/components/annotation-page/top-bar/right-group.tsx
+@@ -3,9 +3,9 @@
+ //
+ // SPDX-License-Identifier: MIT
+ 
+-import React, { useEffect, useCallback } from 'react';
++import React, { useEffect, useCallback, useState } from 'react';
+ import { Col } from 'antd/lib/grid';
+-import Icon, { InfoCircleOutlined } from '@ant-design/icons';
++import Icon, { GlobalOutlined, InfoCircleOutlined } from '@ant-design/icons';
+ import Select from 'antd/lib/select';
+ import Button from 'antd/lib/button';
+ import Modal from 'antd/lib/modal';
+@@ -13,6 +13,7 @@ import notification from 'antd/lib/notification';
+ 
+ import { FilterIcon, FullscreenIcon, GuideIcon } from 'icons';
+ import AutoLabelButton from 'components/common/auto-label-button';
++import GlobalMap from 'components/annotation-page/global-map/global-map';
+ import config from 'config';
+ import {
+     DimensionType, Job, JobStage, JobState,
+@@ -44,6 +45,8 @@ function RightGroup(props: Props): JSX.Element {
+     } = props;
+ 
+     const filters = annotationFilters.length;
++    const [globalMapOpen, setGlobalMapOpen] = useState(false);
++    const closeGlobalMap = useCallback(() => setGlobalMapOpen(false), []);
+ 
+     const openGuide = useCallback(() => {
+         const PADDING = Math.min(window.screen.availHeight, window.screen.availWidth) * 0.4;
+@@ -114,6 +117,18 @@ function RightGroup(props: Props): JSX.Element {
+                 jobInstance={jobInstance}
+                 variant='annotation'
+             />
++            { jobInstance.dimension === DimensionType.DIMENSION_3D && (
++                <Button
++                    type='link'
++                    className='cvat-annotation-header-global-map-button cvat-annotation-header-button'
++                    aria-pressed={globalMapOpen}
++                    onClick={(): void => setGlobalMapOpen((open) => !open)}
++                >
++                    <GlobalOutlined />
++                    Global map
++                </Button>
++            )}
++            { globalMapOpen && <GlobalMap jobInstance={jobInstance} onClose={closeGlobalMap} /> }
+             <Button
+                 type='link'
+                 className='cvat-annotation-header-fullscreen-button cvat-annotation-header-button'

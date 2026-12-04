@@ -193,6 +193,59 @@ def _group_gate_m(grp: str) -> float:
     return 1.2
 
 
+@dataclass(frozen=True)
+class _StaticFirstParams:
+    """Gates of the static-first association, in metres along / across the object's axis.
+
+    Static gates come from the spread of raw detections around a parked object's median on
+    nuScenes mini (vehicles: p95 1.5 m along, 1.1 m across); a parked neighbour sits 5-8 m
+    away along the row, so the static gate never reaches it.
+    """
+
+    static_along: float
+    static_across: float
+    moving_along: float
+    moving_across: float
+    max_speed_mps: float  # fastest plausible motion for the first moving link
+    init_max_lateral_m: float  # off-axis slack of that first link
+    init_max_axis_deg: float  # angle between the motion and the box axis
+    switch_min_disp_m: float  # a static-mode track turns moving past this fitted displacement...
+    switch_min_speed_mps: float  # ...at this speed or faster
+
+
+STATIC_FIRST_PARAMS: Dict[str, _StaticFirstParams] = {
+    "vehicle": _StaticFirstParams(2.0, 1.4, 3.0, 1.6, 20.0, 1.2, 20.0, 1.2, 0.6),
+    "two_wheeler": _StaticFirstParams(1.3, 1.0, 2.2, 1.2, 12.0, 0.9, 25.0, 1.0, 0.6),
+}
+
+
+def _obs_time_s(o: "_TrackObs") -> float:
+    return float(o.timestamp) * 1e-6 if o.timestamp > 0 else 0.5 * float(o.frame_idx)
+
+
+def _axis_yaw(yaws: Sequence[float], weights: Sequence[float]) -> float:
+    """Weighted mean heading axis (mod pi) of `yaws`."""
+    w = np.asarray(weights, dtype=np.float64)
+    y = np.asarray(yaws, dtype=np.float64)
+    c2 = float(np.sum(w * np.cos(2.0 * y)))
+    s2 = float(np.sum(w * np.sin(2.0 * y)))
+    if abs(c2) + abs(s2) <= 1e-9:
+        return float(y[-1]) if len(y) else 0.0
+    return 0.5 * math.atan2(s2, c2)
+
+
+def _axis_offsets(dxy: np.ndarray, axis: float) -> Tuple[float, float]:
+    """|along|, |across| components of `dxy` relative to the axis yaw."""
+    c, s = math.cos(axis), math.sin(axis)
+    return abs(c * float(dxy[0]) + s * float(dxy[1])), abs(-s * float(dxy[0]) + c * float(dxy[1]))
+
+
+def _axis_angle_diff(a: float, b: float) -> float:
+    """Angle between two axes (mod pi), in [0, pi/2]."""
+    d = abs(wrap_angle(float(a) - float(b))) % math.pi
+    return min(d, math.pi - d)
+
+
 def box_lidar_to_global(box7: Sequence[float], T_l2g: np.ndarray) -> np.ndarray:
     """Convert `[cx, cy, cz, l, w, h, yaw]` from LIDAR_TOP to global frame."""
     c_l = np.array([float(box7[0]), float(box7[1]), float(box7[2]), 1.0], dtype=np.float64)
@@ -353,6 +406,33 @@ class _TrackRecord:
     refined_by_seqpos: Dict[int, Tuple[np.ndarray, FrameCandidate3D, bool]] = field(
         default_factory=dict
     )
+    # Static-first association: "static" tracks are matched around a fixed world anchor with
+    # no velocity; "moving" tracks are predicted with a constant-velocity fit. Empty for
+    # groups tracked by the legacy single-stage association.
+    mode: str = ""
+
+    def anchor_xy(self) -> np.ndarray:
+        xy = np.asarray([o.box7_g[:2] for o in self.obs], dtype=np.float64)
+        w = [o.weight for o in self.obs]
+        return np.array([_weighted_median(xy[:, 0], w), _weighted_median(xy[:, 1], w)])
+
+    def axis(self) -> float:
+        return _axis_yaw([o.box7_g[6] for o in self.obs], [o.weight for o in self.obs])
+
+    def cv_fit(self, last_n: int = 0) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Least-squares constant-velocity fit of the (last `last_n`) observations.
+
+        Returns (velocity xy, position xy at the last observation, median residual).
+        """
+        obs = self.obs[-last_n:] if last_n > 0 else self.obs
+        t = np.asarray([_obs_time_s(o) for o in obs], dtype=np.float64)
+        xy = np.asarray([o.box7_g[:2] for o in obs], dtype=np.float64)
+        if len(obs) < 2 or float(np.ptp(t)) < 1e-3:
+            return np.zeros(2), xy[-1].copy(), 0.0
+        A = np.stack([t - t[-1], np.ones_like(t)], axis=1)
+        coef, *_ = np.linalg.lstsq(A, xy, rcond=None)
+        resid = np.linalg.norm(xy - A @ coef, axis=1)
+        return coef[0], coef[1], float(np.median(resid))
 
 
 class NuScenesGlobalTracker:
@@ -367,6 +447,7 @@ class NuScenesGlobalTracker:
         self.single_frame_min_conf = float(getattr(config, "single_frame_min_conf", 0.34))
         self.max_vehicle_yaw_rate_deg = float(getattr(config, "max_vehicle_yaw_rate_deg", 25.0))
         self.include_heading_pointer = bool(getattr(config, "include_heading_pointer", False))
+        self.static_first = bool(getattr(config, "tracker_static_first", True))
 
     @staticmethod
     def _obs_weight(cand: FrameCandidate3D) -> float:
@@ -402,75 +483,57 @@ class NuScenesGlobalTracker:
         active: List[_TrackRecord] = []
         finished: List[_TrackRecord] = []
         next_tid = 1
-        prev_ts = 0
-        prev_fidx = -1
-
-        for seq_pos, (fidx, calib, cands) in enumerate(frame_records):
+        # World boxes of every frame up front: the static-first matcher looks one frame ahead.
+        boxes_by_pos: List[List[np.ndarray]] = []
+        for _fidx, calib, cands in frame_records:
             T_l2g = (
                 np.asarray(calib.T_lidar_to_global, dtype=np.float64)
                 if calib.T_lidar_to_global is not None
                 else np.eye(4, dtype=np.float64)
             )
-            dt = self._dt_seconds(prev_ts, int(calib.timestamp), prev_fidx, fidx) if seq_pos > 0 else 0.5
-            prev_ts = int(calib.timestamp)
-            prev_fidx = fidx
+            boxes_by_pos.append([box_lidar_to_global(c.box7, T_l2g) for c in cands])
 
-            det_boxes_g = [box_lidar_to_global(c.box7, T_l2g) for c in cands]
+        for seq_pos, (fidx, calib, cands) in enumerate(frame_records):
+            ts = int(calib.timestamp)
+            det_boxes_g = boxes_by_pos[seq_pos]
             matched_det_indices = set()
             matched_tr_ids = set()
 
-            # Group Hungarian matching per compatible class group
+            # Hungarian matching per compatible class group
             groups = sorted({_class_group(c.cls_type) for c in cands} | {t.cls_group for t in active})
             for grp in groups:
                 tr_indices = [i for i, t in enumerate(active) if t.cls_group == grp]
                 det_indices = [j for j, c in enumerate(cands) if _class_group(c.cls_type) == grp]
                 if not tr_indices or not det_indices:
                     continue
-
-                base_gate = _group_gate_m(grp)
-                cost_mat = np.full((len(tr_indices), len(det_indices)), 1e6, dtype=np.float64)
-                for r_i, ti in enumerate(tr_indices):
-                    tr = active[ti]
-                    last_obs = tr.obs[-1]
-                    dt_tr = self._dt_seconds(
-                        last_obs.timestamp, int(calib.timestamp), last_obs.frame_idx, fidx
-                    )
-                    pred_box = last_obs.box7_g.copy()
-                    pred_box[:2] = last_obs.box7_g[:2] + tr.vel_g * dt_tr
-                    gate = base_gate * (1.0 + 0.35 * tr.missed_frames)
-
-                    for c_j, dj in enumerate(det_indices):
-                        d_box = det_boxes_g[dj]
-                        dist = float(np.linalg.norm(d_box[:2] - pred_box[:2]))
-                        if dist <= gate:
-                            iou_g, _ = bev_oriented_overlap(d_box, pred_box)
-                            cost_mat[r_i, c_j] = dist - 1.5 * iou_g
-
-                row_ind, col_ind = linear_sum_assignment(cost_mat)
-                for r_i, c_j in zip(row_ind.tolist(), col_ind.tolist()):
-                    if cost_mat[r_i, c_j] >= 1e5:
-                        continue
-                    tr = active[tr_indices[r_i]]
-                    dj = det_indices[c_j]
-                    cand = cands[dj]
-                    b_g = det_boxes_g[dj]
-                    prev_obs = tr.obs[-1]
-                    dt_obs = self._dt_seconds(
-                        prev_obs.timestamp, int(calib.timestamp), prev_obs.frame_idx, fidx
-                    )
-                    v_inst = (b_g[:2] - prev_obs.box7_g[:2]) / max(0.1, dt_obs)
-                    tr.vel_g = 0.65 * v_inst + 0.35 * tr.vel_g if len(tr.obs) >= 2 else v_inst
-                    tr.obs.append(
-                        _TrackObs(
-                            seq_pos=seq_pos,
-                            frame_idx=fidx,
-                            timestamp=int(calib.timestamp),
-                            box7_g=b_g,
-                            cand=cand,
-                            weight=self._obs_weight(cand),
+                if self.static_first and grp in STATIC_FIRST_PARAMS:
+                    lookahead: Optional[Tuple[List[np.ndarray], int, int]] = None
+                    if seq_pos + 1 < len(frame_records):
+                        nxt_fidx, nxt_calib, nxt_cands = frame_records[seq_pos + 1]
+                        lookahead = (
+                            [
+                                b
+                                for b, c in zip(boxes_by_pos[seq_pos + 1], nxt_cands)
+                                if _class_group(c.cls_type) == grp
+                            ],
+                            int(nxt_calib.timestamp),
+                            nxt_fidx,
                         )
+                    pairs = self._match_static_first(
+                        [active[i] for i in tr_indices],
+                        det_indices,
+                        det_boxes_g,
+                        ts,
+                        fidx,
+                        STATIC_FIRST_PARAMS[grp],
+                        lookahead,
                     )
-                    tr.missed_frames = 0
+                else:
+                    pairs = self._match_legacy(
+                        [active[i] for i in tr_indices], det_indices, det_boxes_g, ts, fidx, grp
+                    )
+                for tr, dj in pairs:
+                    self._append_obs(tr, seq_pos, fidx, ts, det_boxes_g[dj], cands[dj])
                     matched_det_indices.add(dj)
                     matched_tr_ids.add(tr.track_id)
 
@@ -478,29 +541,36 @@ class NuScenesGlobalTracker:
             for tr in active:
                 if tr.track_id in matched_tr_ids:
                     still_active.append(tr)
+                    continue
+                tr.missed_frames += 1
+                # A settled static track keeps its anchor through longer occlusions: its gate
+                # does not grow, so waiting costs nothing.
+                max_age = self.max_track_age
+                if tr.mode == "static" and len(tr.obs) >= 3:
+                    max_age *= 2
+                if tr.missed_frames <= max_age:
+                    still_active.append(tr)
                 else:
-                    tr.missed_frames += 1
-                    if tr.missed_frames <= self.max_track_age:
-                        still_active.append(tr)
-                    else:
-                        finished.append(tr)
+                    finished.append(tr)
 
             for dj, cand in enumerate(cands):
                 if dj in matched_det_indices:
                     continue
+                grp = _class_group(cand.cls_type)
                 tr = _TrackRecord(
                     track_id=next_tid,
-                    cls_group=_class_group(cand.cls_type),
+                    cls_group=grp,
                     obs=[
                         _TrackObs(
                             seq_pos=seq_pos,
                             frame_idx=fidx,
-                            timestamp=int(calib.timestamp),
+                            timestamp=ts,
                             box7_g=det_boxes_g[dj],
                             cand=cand,
                             weight=self._obs_weight(cand),
                         )
                     ],
+                    mode="static" if (self.static_first and grp in STATIC_FIRST_PARAMS) else "",
                 )
                 next_tid += 1
                 still_active.append(tr)
@@ -508,6 +578,251 @@ class NuScenesGlobalTracker:
 
         finished.extend(active)
         return finished
+
+    def _append_obs(
+        self,
+        tr: _TrackRecord,
+        seq_pos: int,
+        fidx: int,
+        ts: int,
+        b_g: np.ndarray,
+        cand: FrameCandidate3D,
+    ) -> None:
+        prev_obs = tr.obs[-1]
+        dt_obs = self._dt_seconds(prev_obs.timestamp, ts, prev_obs.frame_idx, fidx)
+        v_inst = (b_g[:2] - prev_obs.box7_g[:2]) / max(0.1, dt_obs)
+        tr.vel_g = 0.65 * v_inst + 0.35 * tr.vel_g if len(tr.obs) >= 2 else v_inst
+        tr.obs.append(
+            _TrackObs(
+                seq_pos=seq_pos,
+                frame_idx=fidx,
+                timestamp=ts,
+                box7_g=b_g,
+                cand=cand,
+                weight=self._obs_weight(cand),
+            )
+        )
+        tr.missed_frames = 0
+        params = STATIC_FIRST_PARAMS.get(tr.cls_group)
+        if tr.mode == "static" and params is not None and len(tr.obs) >= 4:
+            # A slow mover stays inside the static gate for a few frames: switch it to moving
+            # once a constant-velocity fit explains the drift much better than a fixed point.
+            vel, _pos, cv_resid = tr.cv_fit()
+            span_t = _obs_time_s(tr.obs[-1]) - _obs_time_s(tr.obs[0])
+            speed = float(np.linalg.norm(vel))
+            anchor = tr.anchor_xy()
+            static_resid = float(
+                np.median([np.linalg.norm(o.box7_g[:2] - anchor) for o in tr.obs])
+            )
+            if (
+                speed >= params.switch_min_speed_mps
+                and speed * span_t >= params.switch_min_disp_m
+                and cv_resid < 0.5 * static_resid
+            ):
+                tr.mode = "moving"
+
+    def _match_legacy(
+        self,
+        tracks: List[_TrackRecord],
+        det_indices: List[int],
+        det_boxes_g: List[np.ndarray],
+        ts: int,
+        fidx: int,
+        grp: str,
+    ) -> List[Tuple[_TrackRecord, int]]:
+        """Single-stage matching around a velocity prediction (pedestrians, cones, barriers)."""
+        base_gate = _group_gate_m(grp)
+        cost_mat = np.full((len(tracks), len(det_indices)), 1e6, dtype=np.float64)
+        for r_i, tr in enumerate(tracks):
+            last_obs = tr.obs[-1]
+            dt_tr = self._dt_seconds(last_obs.timestamp, ts, last_obs.frame_idx, fidx)
+            pred_box = last_obs.box7_g.copy()
+            pred_box[:2] = last_obs.box7_g[:2] + tr.vel_g * dt_tr
+            gate = base_gate * (1.0 + 0.35 * tr.missed_frames)
+            for c_j, dj in enumerate(det_indices):
+                d_box = det_boxes_g[dj]
+                dist = float(np.linalg.norm(d_box[:2] - pred_box[:2]))
+                if dist <= gate:
+                    iou_g, _ = bev_oriented_overlap(d_box, pred_box)
+                    cost_mat[r_i, c_j] = dist - 1.5 * iou_g
+        row_ind, col_ind = linear_sum_assignment(cost_mat)
+        return [
+            (tracks[r_i], det_indices[c_j])
+            for r_i, c_j in zip(row_ind.tolist(), col_ind.tolist())
+            if cost_mat[r_i, c_j] < 1e5
+        ]
+
+    @staticmethod
+    def _gate_r(xy: np.ndarray, centre: np.ndarray, axis: float, g_along: float, g_across: float) -> float:
+        """Distance of `xy` from `centre` in gate units (1.0 = on the gate's edge)."""
+        along, across = _axis_offsets(xy - centre, axis)
+        return math.hypot(along / g_along, across / g_across)
+
+    def _match_static_first(
+        self,
+        tracks: List[_TrackRecord],
+        det_indices: List[int],
+        det_boxes_g: List[np.ndarray],
+        ts: int,
+        fidx: int,
+        params: _StaticFirstParams,
+        lookahead: Optional[Tuple[List[np.ndarray], int, int]] = None,
+    ) -> List[Tuple[_TrackRecord, int]]:
+        """Two-stage matching for vehicles and two-wheelers.
+
+        Stage 1: every track against every detection. A static track is predicted at its anchor
+        (weighted median of its observations) with a fixed gate along / across its axis, so
+        sensor noise and missed frames never push it onto a neighbouring parked object. A
+        moving track is predicted with a constant-velocity fit of its last observations.
+        Stage 2: a young static track still unmatched may take its first moving step: a leftover
+        detection ahead along the box axis, within `max_speed_mps`. From one frame, parked cars
+        in a row look the same (the next car sits ahead on the axis), so the step must also be
+        backed by the next frame (`lookahead`: its boxes of this group, timestamp, frame index;
+        see `_step_confirmed`).
+        """
+        pairs: List[Tuple[_TrackRecord, int]] = []
+        cost_mat = np.full((len(tracks), len(det_indices)), 1e6, dtype=np.float64)
+        for r_i, tr in enumerate(tracks):
+            last_obs = tr.obs[-1]
+            dt_tr = self._dt_seconds(last_obs.timestamp, ts, last_obs.frame_idx, fidx)
+            if tr.mode == "moving":
+                vel, pos, _ = tr.cv_fit(last_n=4)
+                pred_xy = pos + vel * dt_tr
+                speed = float(np.linalg.norm(vel))
+                axis = math.atan2(float(vel[1]), float(vel[0])) if speed >= 1.0 else tr.axis()
+                grow = 1.0 + 0.35 * tr.missed_frames
+                g_along, g_across = params.moving_along * grow, params.moving_across * grow
+            else:
+                pred_xy = tr.anchor_xy()
+                axis = tr.axis()
+                # One observation is a noisier anchor than a median.
+                grow = 1.2 if len(tr.obs) == 1 else 1.0
+                g_along, g_across = params.static_along * grow, params.static_across * grow
+            pred_box = last_obs.box7_g.copy()
+            pred_box[:2] = pred_xy
+            for c_j, dj in enumerate(det_indices):
+                d_box = det_boxes_g[dj]
+                r = self._gate_r(d_box[:2], pred_xy, axis, g_along, g_across)
+                if r <= 1.0:
+                    iou_g, _ = bev_oriented_overlap(d_box, pred_box)
+                    cost_mat[r_i, c_j] = r - 0.5 * iou_g
+        row_ind, col_ind = linear_sum_assignment(cost_mat)
+        used_tr, used_det = set(), set()
+        for r_i, c_j in zip(row_ind.tolist(), col_ind.tolist()):
+            if cost_mat[r_i, c_j] < 1e5:
+                pairs.append((tracks[r_i], det_indices[c_j]))
+                used_tr.add(r_i)
+                used_det.add(c_j)
+
+        # Stage 2: first moving step of a young static track.
+        cand_tr = [
+            r_i
+            for r_i, tr in enumerate(tracks)
+            if r_i not in used_tr and tr.mode == "static" and len(tr.obs) <= 3 and tr.missed_frames <= 1
+        ]
+        cand_det = [c_j for c_j in range(len(det_indices)) if c_j not in used_det]
+        if not cand_tr or not cand_det:
+            return pairs
+        max_axis = math.radians(params.init_max_axis_deg)
+        init_cost = np.full((len(cand_tr), len(cand_det)), 1e6, dtype=np.float64)
+        for a, r_i in enumerate(cand_tr):
+            tr = tracks[r_i]
+            last_obs = tr.obs[-1]
+            dt_tr = self._dt_seconds(last_obs.timestamp, ts, last_obs.frame_idx, fidx)
+            axis = tr.axis()
+            anchor = tr.anchor_xy()
+            for b, c_j in enumerate(cand_det):
+                d_box = det_boxes_g[det_indices[c_j]]
+                dxy = d_box[:2] - last_obs.box7_g[:2]
+                dist = float(np.linalg.norm(dxy))
+                if dist / dt_tr > params.max_speed_mps or dist < params.static_along:
+                    continue
+                if _axis_angle_diff(float(d_box[6]), axis) > max_axis:
+                    continue
+                if _axis_angle_diff(math.atan2(float(dxy[1]), float(dxy[0])), axis) > max_axis:
+                    continue
+                _along, across = _axis_offsets(dxy, axis)
+                if across > params.init_max_lateral_m:
+                    continue
+                if lookahead is not None and not self._step_confirmed(
+                    lookahead, anchor, d_box[:2], dxy / dt_tr, axis, ts, fidx, params
+                ):
+                    continue
+                init_cost[a, b] = across + 0.02 * dist
+        row_ind, col_ind = linear_sum_assignment(init_cost)
+        for a, b in zip(row_ind.tolist(), col_ind.tolist()):
+            if init_cost[a, b] < 1e5:
+                tr = tracks[cand_tr[a]]
+                tr.mode = "moving"
+                pairs.append((tr, det_indices[cand_det[b]]))
+        return pairs
+
+    def _step_confirmed(
+        self,
+        lookahead: Tuple[List[np.ndarray], int, int],
+        anchor: np.ndarray,
+        det_xy: np.ndarray,
+        vel: np.ndarray,
+        axis: float,
+        ts: int,
+        fidx: int,
+        params: _StaticFirstParams,
+    ) -> bool:
+        """Does the next frame back a first moving step from `anchor` to `det_xy`?
+
+        Each next-frame box is explained by the closer of three hypotheses: the track's object
+        parked at `anchor`, the detection's object parked at `det_xy`, or one object moving on
+        at `vel`. The step stands when some box is best explained by the motion and none by
+        either object staying put. Parked cars in a row fail it: both get detected again.
+        """
+        nxt_boxes, nxt_ts, nxt_fidx = lookahead
+        pred_next = det_xy + vel * self._dt_seconds(ts, nxt_ts, fidx, nxt_fidx)
+        supported = False
+        for b in nxt_boxes:
+            r_move = self._gate_r(b[:2], pred_next, axis, params.moving_along, params.moving_across)
+            r_stay = min(
+                self._gate_r(b[:2], anchor, axis, params.static_along, params.static_across),
+                self._gate_r(b[:2], det_xy, axis, params.static_along, params.static_across),
+            )
+            if r_stay <= 1.0 and r_stay < r_move:
+                return False
+            if r_move <= 1.0 and r_move <= r_stay:
+                supported = True
+        return supported
+
+    def _stitch_static_tracks(self, tracks: List[_TrackRecord]) -> List[_TrackRecord]:
+        """Join static pieces of one parked object that an occlusion longer than the track age
+        split: no frame in common, anchors inside each other's static gate, same axis."""
+        by_id = {t.track_id: t for t in tracks}
+        for grp, params in STATIC_FIRST_PARAMS.items():
+            while True:
+                statics = [t for t in by_id.values() if t.cls_group == grp and t.mode == "static"]
+                info = {
+                    t.track_id: (t.anchor_xy(), t.axis(), {o.seq_pos for o in t.obs}) for t in statics
+                }
+                pairs = []
+                for i, a in enumerate(statics):
+                    anc_a, ax_a, sp_a = info[a.track_id]
+                    for b in statics[i + 1 :]:
+                        anc_b, ax_b, sp_b = info[b.track_id]
+                        if sp_a & sp_b or _axis_angle_diff(ax_a, ax_b) > math.radians(30.0):
+                            continue
+                        heavier_a = sum(o.weight for o in a.obs) >= sum(o.weight for o in b.obs)
+                        axis = ax_a if heavier_a else ax_b
+                        r = self._gate_r(anc_b, anc_a, axis, params.static_along, params.static_across)
+                        if r <= 1.0:
+                            pairs.append((r, a.track_id, b.track_id))
+                if not pairs:
+                    break
+                merged = set()
+                for _r, ia, ib in sorted(pairs):
+                    if ia in merged or ib in merged:
+                        continue
+                    keep, drop = sorted((by_id[ia], by_id[ib]), key=lambda t: t.obs[0].seq_pos)
+                    keep.obs = sorted(keep.obs + drop.obs, key=lambda o: o.seq_pos)
+                    del by_id[drop.track_id]
+                    merged.update((ia, ib))
+        return list(by_id.values())
 
     def _refine_single_track(
         self,
@@ -576,6 +891,11 @@ class NuScenesGlobalTracker:
                 and max_span < self.static_disp_thresh_m * 1.45
                 and med_speed < self.static_speed_thresh_mps
             )
+            if tr.mode:
+                # Static-first association: a track that stayed in its anchor gate for 4+ frames
+                # is parked, whatever its raw detections' jitter. A shorter one may be a piece
+                # of a mover, so it keeps the displacement test above.
+                is_stationary = tr.mode == "static" and (len(obs) >= 4 or is_stationary)
 
         refined_boxes_g: List[np.ndarray] = []
         if is_stationary:
@@ -736,6 +1056,8 @@ class NuScenesGlobalTracker:
             return {}
 
         tracks = self._associate_sequence(frame_records)
+        if self.static_first:
+            tracks = self._stitch_static_tracks(tracks)
         for tr in tracks:
             self._refine_single_track(tr, frame_records)
 

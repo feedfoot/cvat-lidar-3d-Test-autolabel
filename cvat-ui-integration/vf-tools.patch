@@ -1,0 +1,321 @@
+diff --git a/cvat-core/src/annotations-history.ts b/cvat-core/src/annotations-history.ts
+index 3ebfeba..6e19218 100644
+--- a/cvat-core/src/annotations-history.ts
++++ b/cvat-core/src/annotations-history.ts
+@@ -20,8 +20,13 @@ class HistoryTransaction implements ActionItem {
+     public frame: number | null = null;
+     private actions: ActionItem[] = [];
+ 
+-    constructor(action: HistoryActions) {
++    // A multi-frame transaction (an annotation tool that edits a track on many frames) is undone as one
++    // step; its frame is the frame of its first action, where the UI goes back to on undo.
++    private multiFrame: boolean;
++
++    constructor(action: HistoryActions, multiFrame = false) {
+         this.action = action;
++        this.multiFrame = multiFrame;
+     }
+ 
+     public get clientIds(): number[] {
+@@ -35,7 +40,7 @@ class HistoryTransaction implements ActionItem {
+     public add(action: ActionItem): void {
+         if (!this.actions.length) {
+             this.frame = action.frame;
+-        } else if (this.frame !== action.frame) {
++        } else if (!this.multiFrame && this.frame !== action.frame) {
+             throw new Error('All history actions in a transaction must target the same frame');
+         }
+         this.actions.push(action);
+@@ -107,9 +112,9 @@ export default class AnnotationHistory {
+         this._redo = [];
+     }
+ 
+-    public beginTransaction(action: HistoryActions): void {
++    public beginTransaction(action: HistoryActions, multiFrame = false): void {
+         if (this.transaction) throw new Error('Another history transaction is already active');
+-        this.transaction = new HistoryTransaction(action);
++        this.transaction = new HistoryTransaction(action, multiFrame);
+     }
+ 
+     public endTransaction(): void {
+diff --git a/cvat-core/src/enums.ts b/cvat-core/src/enums.ts
+index 4672073..8ea82b9 100644
+--- a/cvat-core/src/enums.ts
++++ b/cvat-core/src/enums.ts
+@@ -164,6 +164,7 @@ export enum HistoryActions {
+     REMOVED_FRAME = 'Removed frame',
+     RESTORED_FRAME = 'Restored frame',
+     COMMIT_ANNOTATIONS = 'Commit annotations',
++    APPLIED_TOOL = 'Applied tool',
+ }
+ 
+ export enum ModelKind {
+diff --git a/cvat-core/src/session-implementation.ts b/cvat-core/src/session-implementation.ts
+index f0ca9e5..fd1a6cd 100644
+--- a/cvat-core/src/session-implementation.ts
++++ b/cvat-core/src/session-implementation.ts
+@@ -637,6 +637,24 @@ export function implementJob(Job: typeof JobClass): typeof JobClass {
+         },
+     });
+ 
++    Object.defineProperty(Job.prototype.actions.transaction, 'implementation', {
++        value: async function transactionImplementation<T>(
++            this: JobClass,
++            callback: () => Promise<T>,
++        ): Promise<T> {
++            const history = getHistory(this);
++            history.beginTransaction(HistoryActions.APPLIED_TOOL, true);
++            try {
++                const result = await callback();
++                history.endTransaction();
++                return result;
++            } catch (error) {
++                await history.abortTransaction();
++                throw error;
++            }
++        },
++    });
++
+     Object.defineProperty(Job.prototype.actions.clear, 'implementation', {
+         value: function clearActionsImplementation(
+             this: JobClass,
+@@ -1446,6 +1464,24 @@ export function implementTask(Task: typeof TaskClass): typeof TaskClass {
+         },
+     });
+ 
++    Object.defineProperty(Task.prototype.actions.transaction, 'implementation', {
++        value: async function transactionImplementation<T>(
++            this: TaskClass,
++            callback: () => Promise<T>,
++        ): Promise<T> {
++            const history = getHistory(this);
++            history.beginTransaction(HistoryActions.APPLIED_TOOL, true);
++            try {
++                const result = await callback();
++                history.endTransaction();
++                return result;
++            } catch (error) {
++                await history.abortTransaction();
++                throw error;
++            }
++        },
++    });
++
+     Object.defineProperty(Task.prototype.actions.clear, 'implementation', {
+         value: function clearActionsImplementation(
+             this: TaskClass,
+diff --git a/cvat-core/src/session.ts b/cvat-core/src/session.ts
+index 198391a..33452de 100644
+--- a/cvat-core/src/session.ts
++++ b/cvat-core/src/session.ts
+@@ -393,6 +393,10 @@ function buildDuplicatedAPI(prototype): void {
+                     const result = await PluginRegistry.apiWrapper.call(this, prototype.actions.get);
+                     return result;
+                 },
++                async transaction(callback) {
++                    const result = await PluginRegistry.apiWrapper.call(this, prototype.actions.transaction, callback);
++                    return result;
++                },
+             },
+             writable: true,
+         }),
+@@ -482,6 +486,9 @@ export class Session {
+             undo: [HistoryActions, number | null][];
+             redo: [HistoryActions, number | null][];
+         }>;
++        // Runs callback (which saves object states, on any frames) as one undo step: 'Applied tool'.
++        // If callback throws, its changes are rolled back.
++        transaction: <T>(callback: () => Promise<T>) => Promise<T>;
+     };
+ 
+     public frames: {
+@@ -554,6 +561,7 @@ export class Session {
+             freeze: Object.getPrototypeOf(this).actions.freeze.bind(this),
+             clear: Object.getPrototypeOf(this).actions.clear.bind(this),
+             get: Object.getPrototypeOf(this).actions.get.bind(this),
++            transaction: Object.getPrototypeOf(this).actions.transaction.bind(this),
+         };
+ 
+         this.frames = {
+diff --git a/cvat-ui/src/components/annotation-page/global-map/map-builder.ts b/cvat-ui/src/components/annotation-page/global-map/map-builder.ts
+index 768fcb3..5fbf77d 100644
+--- a/cvat-ui/src/components/annotation-page/global-map/map-builder.ts
++++ b/cvat-ui/src/components/annotation-page/global-map/map-builder.ts
+@@ -9,8 +9,8 @@
+ // scan-to-map ICP on the non-ground points (x, y and yaw only: the sensor stays level).
+ 
+ import * as THREE from 'three';
+-import { PCDLoader } from 'three/examples/jsm/loaders/PCDLoader';
+ import { Job, ObjectState, ShapeType } from 'cvat-core-wrapper';
++import { loadFrameCloud } from 'vf-tools/pcd';
+ 
+ export interface MapBox {
+     clientID: number;
+@@ -48,49 +48,12 @@ export interface BuildProgress {
+     total: number;
+ }
+ 
+-const POSE_LINE = /^#\s*(?:NUSCENES_POSE|POSE|LIDAR_TO_WORLD)\s*:?\s*(.+)$/m;
+ const MAP_VOXEL = 0.2;
+ // Points further than this from the sensor are sparse and noisy; the map keeps the near field.
+ const MAP_RANGE = 60;
+ const SCAN_VOXEL = 0.25;
+ const ICP_VOXEL = 0.4;
+ 
+-function headerOf(buffer: ArrayBuffer): string {
+-    const text = new TextDecoder('latin1').decode(new Uint8Array(buffer, 0, Math.min(32768, buffer.byteLength)));
+-    const end = text.indexOf('\nDATA');
+-    return end >= 0 ? text.slice(0, end) : text;
+-}
+-
+-function poseFromHeader(header: string): THREE.Matrix4 | null {
+-    const match = header.match(POSE_LINE);
+-    if (!match) return null;
+-    const values = match[1].trim().split(/[\s,]+/).map(Number).filter((v) => Number.isFinite(v));
+-    if (values.length < 16) return null;
+-    // Matrix4.set takes row-major values.
+-    return new THREE.Matrix4().set(...(values.slice(0, 16) as [
+-        number, number, number, number, number, number, number, number,
+-        number, number, number, number, number, number, number, number,
+-    ]));
+-}
+-
+-function finitePositions(points: THREE.Points): Float32Array {
+-    const source = points.geometry.getAttribute('position').array as Float32Array;
+-    const out = new Float32Array(source.length);
+-    let n = 0;
+-    for (let i = 0; i < source.length; i += 3) {
+-        const x = source[i];
+-        const y = source[i + 1];
+-        const z = source[i + 2];
+-        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && (x !== 0 || y !== 0 || z !== 0)) {
+-            out[n++] = x;
+-            out[n++] = y;
+-            out[n++] = z;
+-        }
+-    }
+-    points.geometry.dispose();
+-    return out.subarray(0, n);
+-}
+-
+ // Integer key of a voxel; exact for |index| < 2^17 in x, y and < 2^11 in z.
+ function voxelKey(ix: number, iy: number, iz: number): number {
+     return (((ix + 131072) * 262144) + (iy + 131072)) * 4096 + (iz + 2048);
+@@ -377,7 +340,6 @@ export async function buildGlobalMap(
+     onProgress: (progress: BuildProgress) => void,
+     isCancelled: () => boolean,
+ ): Promise<GlobalMapData | null> {
+-    const loader = new PCDLoader();
+     const start = job.startFrame;
+     const stop = job.stopFrame;
+     const total = stop - start + 1;
+@@ -396,13 +358,10 @@ export async function buildGlobalMap(
+         if (isCancelled()) return null;
+         onProgress({ stage: 'loading', done: frame - start, total });
+ 
+-        const frameData = await job.frames.get(frame);
+-        const { imageData } = await frameData.data();
+-        const buffer = await (imageData as Blob).arrayBuffer();
+-        const header = headerOf(buffer);
+-        const raw = finitePositions(loader.parse(buffer));
+-
+-        const headerPose = poseFromHeader(header);
++        // Shared with the annotation tools (vf-tools/pcd): each frame is downloaded once.
++        const cloud = await loadFrameCloud(job, frame);
++        const raw = cloud.points;
++        const headerPose = cloud.pose;
+         if (poseSource === null) poseSource = headerPose ? 'header' : 'estimated';
+         const frameGround = estimateGroundZ(raw);
+         if (frame === start) groundZ = frameGround;
+diff --git a/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-basics.tsx b/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-basics.tsx
+index 27a1531..1a88b89 100644
+--- a/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-basics.tsx
++++ b/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-basics.tsx
+@@ -236,6 +236,7 @@ function ItemTopComponent(props: Props): JSX.Element {
+                     className='cvat-object-item-menu-button'
+                     menu={ItemMenu({
+                         jobInstance,
++                        clientID,
+                         locked,
+                         serverID,
+                         shapeType,
+diff --git a/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-menu.tsx b/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-menu.tsx
+index 52fbf16..3d354dc 100644
+--- a/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-menu.tsx
++++ b/cvat-ui/src/components/annotation-page/standard-workspace/objects-side-bar/object-item-menu.tsx
+@@ -16,12 +16,14 @@ import {
+     OneLayerBackwardIcon, OneLayerForwardIcon, SimplifyIcon,
+ } from 'icons';
+ import CVATTooltip from 'components/common/cvat-tooltip';
++import { vfObjectMenuItems } from 'vf-tools/menu';
+ import { ColorBy } from 'reducers';
+ import {
+     DimensionType, Job, ObjectType, ShapeType,
+ } from 'cvat-core-wrapper';
+ 
+ interface Props {
++    clientID: number;
+     locked: boolean;
+     serverID: number | null;
+     shapeType: ShapeType;
+@@ -333,7 +335,7 @@ function RunAnnotationActionItem(props: ItemProps): JSX.Element {
+ 
+ export default function ItemMenu(props: Props): MenuProps {
+     const {
+-        locked, shapeType, objectType, colorBy, jobInstance,
++        clientID, locked, shapeType, objectType, colorBy, jobInstance, closeMenu,
+     } = props;
+ 
+     enum MenuKeys {
+@@ -459,6 +461,11 @@ export default function ItemMenu(props: Props): MenuProps {
+         label: <RunAnnotationActionItem toolProps={props} />,
+     });
+ 
++    // VinFast-style annotation tools (vf-tools): 3D cuboids only.
++    if (!is2D && shapeType === ShapeType.CUBOID) {
++        items.push(...vfObjectMenuItems({ clientID, locked, closeMenu }));
++    }
++
+     return {
+         items,
+         onClick: (event): void => {
+diff --git a/cvat-ui/src/components/annotation-page/standard3D-workspace/standard3D-workspace.tsx b/cvat-ui/src/components/annotation-page/standard3D-workspace/standard3D-workspace.tsx
+index 3e702bc..846682c 100644
+--- a/cvat-ui/src/components/annotation-page/standard3D-workspace/standard3D-workspace.tsx
++++ b/cvat-ui/src/components/annotation-page/standard3D-workspace/standard3D-workspace.tsx
+@@ -15,6 +15,7 @@ import CanvasLayout from 'components/annotation-page/canvas/grid-layout/canvas-l
+ import CanvasPointContextMenuComponent from 'components/annotation-page/canvas/views/canvas2d/canvas-point-context-menu';
+ import RemoveConfirmComponent from 'components/annotation-page/standard-workspace/remove-confirm';
+ import PropagateConfirmComponent from 'components/annotation-page/standard-workspace/propagate-confirm';
++import VfToolsHost from 'vf-tools/host';
+ 
+ export default function StandardWorkspace3DComponent(): JSX.Element {
+     return (
+@@ -26,6 +27,7 @@ export default function StandardWorkspace3DComponent(): JSX.Element {
+             <CanvasContextMenuContainer />
+             <CanvasPointContextMenuComponent />
+             <RemoveConfirmComponent />
++            <VfToolsHost />
+         </Layout>
+     );
+ }
+diff --git a/cvat-ui/src/index.tsx b/cvat-ui/src/index.tsx
+index c682eaf..11d1a17 100644
+--- a/cvat-ui/src/index.tsx
++++ b/cvat-ui/src/index.tsx
+@@ -29,6 +29,7 @@ import PluginsEntrypoint from 'components/plugins-entrypoint';
+ import LayoutGrid from 'components/layout-grid/layout-grid';
+ import { logError } from 'cvat-logger';
+ import createCVATStore, { getCVATStore } from 'cvat-store';
++import installDevDebug from 'vf-tools/dev-debug';
+ import createRootReducer from 'reducers/root-reducer';
+ import { enableReviewLog } from 'review-log';
+ import { activateOrganizationAsync } from 'actions/organization-actions';
+@@ -48,6 +49,7 @@ createCVATStore(createRootReducer);
+ enableReviewLog();
+ 
+ const cvatStore = getCVATStore();
++installDevDebug();
+ 
+ dayjs.extend(customParseFormat);
+ dayjs.extend(advancedFormat);

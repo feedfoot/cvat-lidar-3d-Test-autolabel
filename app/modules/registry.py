@@ -29,7 +29,7 @@ SCENE_TAXONOMY: List[Dict[str, Any]] = [
             {
                 "id": SceneBranch.EXTERIOR_3D.value,
                 "label": "3D (LiDAR / Point Cloud)",
-                "description": "Phát hiện 3D Cuboid với Pose-Frustum-3D Dual-Branch, nuScenes 6-Cam LiDAR-First & fallback 360° LiDAR thuần.",
+                "description": "Phát hiện 3D Cuboid trên dữ liệu nuScenes đầy đủ (LIDAR_TOP + 6 camera, có calib): LiDAR-First, frustum từ camera.",
                 "allowed_methods": [
                     AnnotationMethod.DETECTION_3D.value,
                     AnnotationMethod.SEGMENTATION_3D.value,

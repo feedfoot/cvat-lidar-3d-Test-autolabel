@@ -10,7 +10,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from app.backends.local_models import LocalModelManager
 from app.config.settings import load_settings
 from app.core.enums import BackendType, DataType, ShapeType
+from app.core.exceptions import ConfigurationError
 from app.core.ir import CanonicalTrack
 from app.cvat.client import CVATClient
 from app.cvat.media_downloader import MediaDownloader
@@ -36,7 +37,13 @@ from app.modules.lidar_3d.nuscenes_profile import (
     rot_z,
     wrap_angle,
 )
-from app.modules.lidar_3d.pose_frustum_runner import _parse_pcd_bytes, load_pointcloud_and_calib
+from app.modules.lidar_3d.nuscenes_pipeline import NuScenesPipelineConfig
+from app.modules.lidar_3d.pose_frustum_runner import (
+    CuboidPrediction3D,
+    _parse_pcd_bytes,
+    box7_to_cvat_cuboid16,
+    load_pointcloud_and_calib,
+)
 from app.server import PlatformContainer, create_app
 from tests.mock_cvat_server import MockCVATServer, MockCVATState, make_synthetic_jpeg
 
@@ -110,6 +117,17 @@ class TestNuScenesProfile(unittest.TestCase):
         parsed_pts, _ = _parse_pcd_bytes(raw)
         self.assertEqual(parsed_pts.shape, (3, 4))
         np.testing.assert_allclose(parsed_pts, pts, atol=1e-5)
+        self.assertIsNone(parsed_calib.T_lidar_to_global)
+
+    def test_nuscenes_pcd_header_keeps_lidar_pose(self) -> None:
+        pts = np.zeros((2, 4), dtype=np.float32)
+        pose = make_T(rot_z(0.7), [1234.5, -987.25, 1.84])
+        calib = NuScenesFrameCalib(lidar_height=1.84, cameras={}, sample_token="tok", T_lidar_to_global=pose)
+        raw = build_nuscenes_pcd_bytes(pts, calib)
+        self.assertIn(b"# NUSCENES_POSE: ", raw)
+        parsed = parse_nuscenes_pcd_header(raw)
+        assert parsed is not None
+        np.testing.assert_allclose(parsed.T_lidar_to_global, pose, atol=1e-6)
 
     def test_five_col_bin_loading_nuscenes_profile(self) -> None:
         arr5 = np.array(
@@ -174,59 +192,91 @@ class TestNuScenesProfile(unittest.TestCase):
             self.assertTrue(f0.context_image_paths["CAM_BACK"].is_file())
             client.close()
 
-    def test_canonical_track_output_mode_tracks(self) -> None:
-        # Build a synthetic point cloud containing a clear car-sized cluster in front of sensor
-        rng = np.random.default_rng(7)
-        ground = np.column_stack(
-            [
-                rng.uniform(-15, 25, 400),
-                rng.uniform(-15, 15, 400),
-                np.full(400, -1.84) + rng.normal(0, 0.02, 400),
-                np.ones(400),
-            ]
+    def _one_camera_calib(self) -> NuScenesFrameCalib:
+        cam = NuScenesCameraCalib(
+            name="CAM_FRONT",
+            K=np.array([[1200.0, 0.0, 800.0], [0.0, 1200.0, 450.0], [0.0, 0.0, 1.0]]),
+            T_lidar_to_cam=np.eye(4, dtype=np.float64),
         )
-        car_pts = np.column_stack(
-            [
-                rng.uniform(-1.0, 1.0, 80),
-                rng.uniform(10.0, 14.0, 80),
-                rng.uniform(-1.6, -0.3, 80),
-                np.ones(80),
-            ]
-        )
-        pts = np.vstack([ground, car_pts]).astype(np.float32)
+        return NuScenesFrameCalib(lidar_height=1.84, cameras={"CAM_FRONT": cam})
 
-        with tempfile.TemporaryDirectory() as tmp:
-            pcd_path = Path(tmp) / "frame_000000.pcd"
-            pcd_path.write_bytes(build_nuscenes_pcd_bytes(pts, None))
-            settings = load_settings(root_dir=PROJECT_ROOT)
-            mgr = LocalModelManager(settings)
-            adapter = Lidar3DDetectionAdapter()
-            meta = TaskMetadata(
-                task_id=888,
-                task_name="nuScenes Track Test",
-                data_type=DataType.POINTCLOUD_3D,
-                total_frames=2,
-                active_frames=[0, 1],
-                frame_names={0: "scene_000.pcd", 1: "scene_001.pcd"},
-                labels=[CVATLabelInfo(id=1, name="car", type="cuboid")],
+    def _track_meta(self) -> TaskMetadata:
+        return TaskMetadata(
+            task_id=888,
+            task_name="nuScenes Track Test",
+            data_type=DataType.POINTCLOUD_3D,
+            total_frames=2,
+            active_frames=[0, 1],
+            frame_names={0: "scene_000.pcd", 1: "scene_001.pcd"},
+            labels=[CVATLabelInfo(id=1, name="car", type="cuboid")],
+        )
+
+    def test_canonical_track_output_mode_tracks(self) -> None:
+        settings = load_settings(root_dir=PROJECT_ROOT)
+        mgr = LocalModelManager(settings)
+        adapter = Lidar3DDetectionAdapter()
+        frames = [(0, Path("scene_000.pcd")), (1, Path("scene_001.pcd"))]
+
+        def _car(x: float) -> CuboidPrediction3D:
+            return CuboidPrediction3D(
+                cls_type="car",
+                cuboid_points=box7_to_cvat_cuboid16(np.array([x, 12.0, -1.0, 4.5, 1.9, 1.6, 0.0])),
+                heading_points=None,
+                confidence=0.8,
+                track_id=1,
+                occluded=False,
+                attributes={},
+                num_pts=120,
             )
+
+        mock_pipe = MagicMock()
+        mock_pipe.config = NuScenesPipelineConfig()
+        mock_pipe.extract_frame_candidates.return_value = []
+        mock_det = MagicMock()
+        mock_det.detect_image.return_value = []
+        with patch.object(adapter, "_build_nuscenes_pipeline", return_value=(mock_det, mock_pipe)), patch.object(
+            adapter, "_collect_nuscenes_camera_images", return_value={"CAM_FRONT": np.zeros((9, 16, 3), np.uint8)}
+        ), patch.object(adapter, "_load_nuscenes_frame_calib", return_value=self._one_camera_calib()), patch(
+            "app.modules.lidar_3d.adapter.load_pointcloud_and_calib",
+            return_value=(np.zeros((20, 4), dtype=np.float32), None),
+        ), patch(
+            "app.modules.lidar_3d.adapter.NuScenesGlobalTracker.refine_sequence",
+            return_value={0: [_car(0.0)], 1: [_car(0.5)]},
+        ):
             recs = adapter.predict_sequence(
-                [(0, pcd_path), (1, pcd_path)],
-                meta,
-                {
-                    "sensor_profile": "nuscenes",
-                    "inference_mode": "lidar_only",
-                    "output_mode": "tracks",
-                    "confidence": 0.30,
-                },
+                frames,
+                self._track_meta(),
+                {"output_mode": "tracks", "track_anchor_refine": False},
                 BackendType.LOCAL,
                 mgr,
             )
-            self.assertGreater(len(recs), 0)
-            for r in recs:
-                self.assertIsInstance(r, CanonicalTrack)
-                self.assertTrue(r.track_key.startswith("pf3d_"))
-                self.assertEqual(r.keyframes[0].shape_type, ShapeType.CUBOID)
+        self.assertEqual(len(recs), 1)
+        track = recs[0]
+        self.assertIsInstance(track, CanonicalTrack)
+        self.assertTrue(track.track_key.startswith("pf3d_"))
+        self.assertEqual([kf.frame for kf in track.keyframes], [0, 1])
+        self.assertEqual(track.keyframes[0].shape_type, ShapeType.CUBOID)
+
+    def test_frame_without_cameras_or_calibration_is_rejected(self) -> None:
+        settings = load_settings(root_dir=PROJECT_ROOT)
+        mgr = LocalModelManager(settings)
+        adapter = Lidar3DDetectionAdapter()
+        frames = [(0, Path("scene_000.pcd"))]
+        cases = {
+            "no camera images": ({}, self._one_camera_calib()),
+            "no calibration": ({"CAM_FRONT": np.zeros((9, 16, 3), np.uint8)}, None),
+        }
+        for name, (images, calib) in cases.items():
+            with self.subTest(name), patch.object(
+                adapter, "_build_nuscenes_pipeline", return_value=(MagicMock(), MagicMock())
+            ), patch.object(adapter, "_collect_nuscenes_camera_images", return_value=images), patch.object(
+                adapter, "_load_nuscenes_frame_calib", return_value=calib
+            ), patch(
+                "app.modules.lidar_3d.adapter.load_pointcloud_and_calib",
+                return_value=(np.zeros((20, 4), dtype=np.float32), None),
+            ):
+                with self.assertRaises(ConfigurationError):
+                    adapter.predict_sequence(frames, self._track_meta(), {}, BackendType.LOCAL, mgr)
 
     def test_e2e_nuscenes_real_frame_if_downloaded(self) -> None:
         mini_dir = PROJECT_ROOT / "datasets" / "nuscenes" / "v1.0-mini"
@@ -290,8 +340,6 @@ class TestNuScenesProfile(unittest.TestCase):
                         "module_id": "det_lidar_3d",
                         "backend_type": "local",
                         "params": {
-                            "sensor_profile": "nuscenes",
-                            "inference_mode": "auto",
                             "output_mode": "shapes",
                             "confidence": 0.30,
                         },

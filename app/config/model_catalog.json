@@ -2,7 +2,7 @@
   "models": [
     {
       "id": "pose_frustum_dual_branch",
-      "name": "Pose-Frustum-3D Dual-Branch (YOLOv8s-Seg + YOLOv8s-Pose + LiDAR)",
+      "name": "nuScenes Frustum (YOLOv8s-Seg + YOLOv8s-Pose + LiDAR)",
       "family": "pose_frustum_3d",
       "methods": ["detection_3d"],
       "relative_path": "weights/yolov8s-seg.pt",
@@ -13,11 +13,11 @@
       "requires_download_confirm": false,
       "bundled": true,
       "preinstalled_source": "",
-      "notes": "Integrated Pose-Frustum-3D Dual-Branch engine (Branch A: L-Shape vehicles; Branch B: Pose-Guided 3D VRU + 3D MOT) with automatic LiDAR-only fallback when context images are absent.",
+      "notes": "nuScenes LIDAR_TOP + 6-camera frustum pipeline (L-Shape vehicles, pose-guided pedestrian / cyclist heading, global 3D MOT). Every frame needs its calibration and the six camera images.",
       "dependencies": [
         {
           "id": "yolov8s_pose_frustum",
-          "name": "YOLOv8s-Pose (Pose-Frustum Branch B)",
+          "name": "YOLOv8s-Pose (pedestrian / cyclist heading)",
           "relative_path": "weights/yolov8s-pose.pt",
           "size_mb": 22.4,
           "download_url": "",

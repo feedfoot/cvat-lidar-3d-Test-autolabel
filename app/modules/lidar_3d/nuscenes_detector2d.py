@@ -1,6 +1,6 @@
 """Multi-branch 2D perception for nuScenes 6-camera fusion.
 
-Runs three local models offline without duplicating or overriding KITTI adapters:
+Runs three local models offline:
 1. ``yolov8s-seg.pt``: distinct COCO mapping for pedestrian, bicycle, car, motorcycle, bus, truck.
 2. ``yolov8s-pose.pt``: 17-keypoint human skeletons (full image + 3x ROI crop) for pedestrians.
 3. ``yolov8s-worldv2.pt`` (+ offline ``clip/ViT-B-32.pt``): open-vocabulary detection for
@@ -329,7 +329,7 @@ class NuScenesDetector2D:
                     det.keypoints = pose_kpts[best_i]
                     used_pose.add(best_i)
 
-            # ROI crop pose for unmatched seg pedestrians (mirrors Perception2DWrapper 3x ROI boost)
+            # ROI crop pose for unmatched seg pedestrians (3x ROI boost)
             for det in seg_dets:
                 if det.cls_type != "pedestrian" or det.keypoints is not None:
                     continue

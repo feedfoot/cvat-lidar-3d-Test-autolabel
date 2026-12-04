@@ -48,7 +48,7 @@ def _build_cvat_labels(models_mod: Any) -> List[Any]:
                 name="branch",
                 mutable=True,
                 input_type=models_mod.InputTypeEnum("select"),
-                values=["A_vehicle_lshape", "B_pose_guided", "lidar_only"],
+                values=["A_vehicle_lshape", "B_pose_guided"],
                 default_value="A_vehicle_lshape",
             ),
             models_mod.AttributeRequest(

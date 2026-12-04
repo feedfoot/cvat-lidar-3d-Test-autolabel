@@ -125,15 +125,18 @@ def _bound_values(cls: str) -> List[Tuple[float, ...]]:
 
 
 def size_range(cls: str) -> Optional[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]]:
-    """Plausible (l, w, h) ranges for a canonical class, or None when unknown."""
-    bounds = _bound_values(cls)
-    if not bounds:
+    """Plausible (l, w, h) ranges for a size class, widened by the warning margin; None when unknown.
+
+    The table lives in ``tools/limits.py`` (built from ``_bound_values``, or the size limits file), so QC,
+    the timeline and the tools agree.
+    """
+    from app.modules.lidar_3d.tools import limits  # imported here: limits builds on this module
+
+    ranges = limits.class_limits(cls)
+    if ranges is None:
         return None
-    dims = []
-    for d in range(3):
-        lo = min(b[d] for b in bounds) * (1.0 - SIZE_SLACK)
-        hi = max(b[d] for b in bounds) * (1.0 + SIZE_SLACK)
-        dims.append((lo, hi))
+    margin = limits.slack()
+    dims = [(lo * (1.0 - margin), hi * (1.0 + margin)) for lo, hi in ranges]
     return dims[0], dims[1], dims[2]
 
 
@@ -238,9 +241,11 @@ def _wrap(a: float) -> float:
 
 
 def check_size(boxes: Iterable[QCCuboid]) -> List[QCIssue]:
+    from app.modules.lidar_3d.tools.limits import class_for_label
+
     issues: List[QCIssue] = []
     for b in boxes:
-        cls = canonical_class(b.label)
+        cls = class_for_label(b.label)
         rng = size_range(cls) if cls else None
         if rng is None:
             continue

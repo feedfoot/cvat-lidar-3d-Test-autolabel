@@ -58,8 +58,11 @@ scene-0061 nằm trong phần dùng để tinh chỉnh nên chỉ để tham kh�
 
 | Tập | mAP | NDS_proxy | P@2m | R@2m | F1@2m |
 | --- | --- | --- | --- | --- | --- |
-| mini_val | 0,424 | 0,426 | 0,749 | 0,640 | 0,690 |
-| scene-0061, 39 frame | 0,292 | 0,325 | 0,656 | 0,464 | 0,544 |
+| mini_val | 0,443 | 0,453 | 0,829 | 0,634 | 0,718 |
+| scene-0061, 39 frame | 0,295 | 0,332 | 0,719 | 0,458 | 0,559 |
+
+Bảng trên được cập nhật ngày 04/12/2026, sau khi thêm dọn cuối chuỗi và tracking "đứng yên trước"
+(`docs/TRACKING.md`). Các bảng dưới vẫn là số ngày 02/12/2026.
 
 Tỷ lệ lật 180° (hộp đúng vị trí nhưng hướng lệch hơn 150°), người + xe 2 bánh:
 
