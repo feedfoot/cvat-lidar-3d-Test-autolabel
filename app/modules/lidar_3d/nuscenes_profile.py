@@ -57,6 +57,69 @@ NUSC_CATEGORY_TO_DET: Dict[str, str] = {
     "movable_object.barrier": "barrier",
 }
 
+# The 18 long-tail classes of LT3D / AutoExpert (arXiv 2506.02914), in the authors' order.
+LT3D_CLASSES: List[str] = [
+    "car",
+    "truck",
+    "trailer",
+    "bus",
+    "construction_vehicle",
+    "bicycle",
+    "motorcycle",
+    "emergency_vehicle",
+    "adult",
+    "child",
+    "police_officer",
+    "construction_worker",
+    "stroller",
+    "personal_mobility",
+    "pushable_pullable",
+    "debris",
+    "traffic_cone",
+    "barrier",
+]
+
+# nuScenes category -> LT3D class. Not mapped (dropped): wheelchair, bicycle_rack, animal.
+NUSC_CATEGORY_TO_LT3D: Dict[str, str] = {
+    "vehicle.car": "car",
+    "vehicle.truck": "truck",
+    "vehicle.bus.bendy": "bus",
+    "vehicle.bus.rigid": "bus",
+    "vehicle.trailer": "trailer",
+    "vehicle.construction": "construction_vehicle",
+    "vehicle.emergency.ambulance": "emergency_vehicle",
+    "vehicle.emergency.police": "emergency_vehicle",
+    "vehicle.motorcycle": "motorcycle",
+    "vehicle.bicycle": "bicycle",
+    "human.pedestrian.adult": "adult",
+    "human.pedestrian.child": "child",
+    "human.pedestrian.police_officer": "police_officer",
+    "human.pedestrian.construction_worker": "construction_worker",
+    "human.pedestrian.stroller": "stroller",
+    "human.pedestrian.personal_mobility": "personal_mobility",
+    "movable_object.pushable_pullable": "pushable_pullable",
+    "movable_object.debris": "debris",
+    "movable_object.trafficcone": "traffic_cone",
+    "movable_object.barrier": "barrier",
+}
+
+# LT3D class -> nuScenes 10-class detection name. Classes missing here have no 10-class equivalent.
+LT3D_TO_DET: Dict[str, str] = {
+    "car": "car",
+    "truck": "truck",
+    "trailer": "trailer",
+    "bus": "bus",
+    "construction_vehicle": "construction_vehicle",
+    "bicycle": "bicycle",
+    "motorcycle": "motorcycle",
+    "adult": "pedestrian",
+    "child": "pedestrian",
+    "police_officer": "pedestrian",
+    "construction_worker": "pedestrian",
+    "traffic_cone": "traffic_cone",
+    "barrier": "barrier",
+}
+
 
 def quat_to_rot(q_wxyz: List[float] | np.ndarray) -> np.ndarray:
     """Convert quaternion ``[w, x, y, z]`` to a ``(3, 3)`` rotation matrix."""

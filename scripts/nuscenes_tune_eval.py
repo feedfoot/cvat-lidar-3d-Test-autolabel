@@ -37,6 +37,7 @@ from app.modules.lidar_3d.nuscenes_detector2d import NuScenesDetector2D
 from app.modules.lidar_3d.nuscenes_eval import (
     CLASS_RANGE_M,
     evaluate_nuscenes,
+    evaluate_ready_boxes,
     evaluate_temporal_and_overlap,
     format_eval_table,
 )
@@ -245,6 +246,10 @@ def _evaluate_pipeline_tokens(
 
     metrics = evaluate_nuscenes(preds_by_frame, gts_by_frame)
     metrics["temporal_and_overlap"] = evaluate_temporal_and_overlap(ordered_preds, ordered_calibs)
+    scene_frames = {sname: [tok for _fidx, tok, _smp, _dets in items] for sname, items in scenes_grouped}
+    metrics["ready_boxes"] = evaluate_ready_boxes(preds_by_frame, gts_by_frame, scene_frames, check_ids=True)
+    # Record what was scored: val keeps only scenes whose files are present, which can change.
+    metrics["scenes"] = sorted(scene_frames)
     return metrics
 
 
@@ -524,6 +529,32 @@ def _flip_line(stats: Dict[str, Any]) -> str:
     return f"{stats['flips']}/{stats['tp']} = {100 * stats['flip_rate']:.1f}%{static}"
 
 
+def _eval_sets(ds: NuScenesMini) -> List[Tuple[str, List[str]]]:
+    """The held-out sets to score: the default mini sets when their files exist, then val4 and val.
+
+    On v1.0-trainval only val keyframes are downloaded, so scene-0061 (train) is skipped there.
+    """
+    sets: List[Tuple[str, List[str]]] = [("mini_val", ds.split_sample_tokens("mini_val"))]
+    if "scene-0061" in ds.scenes_by_name and ds.scene_has_files("scene-0061"):
+        sets.append(("scene0061_10f", ds.scene_sample_tokens("scene-0061", max_samples=10)))
+        sets.append(("scene0061_full", ds.scene_sample_tokens("scene-0061")))
+    sets.append(("val4", ds.split_sample_tokens("val4")))
+    val_tokens = ds.split_sample_tokens("val")
+    if len(val_tokens) > len(sets[-1][1]):  # more than the val4 scenes: real val data is present
+        sets.append(("val", val_tokens))
+    return [(tag, toks) for tag, toks in sets if toks]
+
+
+def _ready_line(r: Dict[str, Any]) -> str:
+    if not r.get("gt_total"):
+        return "n/a"
+    return (
+        f"ready {100 * r['ready_rate']:.1f}% | fix {100 * r['fix_rate']:.1f}% | "
+        f"missing {100 * r['missing_rate']:.1f}% of {r['gt_total']} GT | extra {r['extra_per_frame']}/frame | "
+        f"fails {r['fail_reasons']} | id_checked={r['id_checked']}"
+    )
+
+
 def stage_eval(ds: NuScenesMini, out_dir: Path, cache_dir: Path, vru_heading_mode: str = "full") -> None:
     """Evaluate tuned pipeline on held-out ``mini_val`` and ``scene-0061`` (10f & full).
 
@@ -536,14 +567,11 @@ def stage_eval(ds: NuScenesMini, out_dir: Path, cache_dir: Path, vru_heading_mod
     suffix = "" if vru_heading_mode == "full" else f"_{vru_heading_mode}"
     det = NuScenesDetector2D(PROJECT_ROOT)
 
-    for tag, tokens in (
-        ("mini_val", ds.split_sample_tokens("mini_val")),
-        ("scene0061_10f", ds.scene_sample_tokens("scene-0061", max_samples=10)),
-        ("scene0061_full", ds.scene_sample_tokens("scene-0061")),
-    ):
+    for tag, tokens in _eval_sets(ds):
         metrics = _evaluate_pipeline_tokens(ds, tokens, cfg, cache_dir, detector=det)
         print(format_eval_table(metrics, title=f"Tuned Pipeline ({tag}, VRU heading: {vru_heading_mode})"))
         print(f"Temporal & overlap [{tag}]: {metrics.get('temporal_and_overlap', {})}")
+        print(f"Ready boxes [{tag}]: {_ready_line(metrics['ready_boxes'])}")
         (out_dir / f"tuned_{tag}{suffix}.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
         full_path = out_dir / f"tuned_{tag}.json"

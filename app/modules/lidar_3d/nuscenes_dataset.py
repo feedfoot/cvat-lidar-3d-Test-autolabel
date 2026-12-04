@@ -175,6 +175,26 @@ class NuScenesMini:
             cur_tok = str(smp.get("next") or "")
         return tokens
 
+    def scene_has_files(self, scene_name: str) -> bool:
+        """True when every keyframe of the scene has its LIDAR_TOP and six camera files on disk."""
+        for tok in self.scene_sample_tokens(scene_name):
+            for chan in ("LIDAR_TOP", *NUSC_CAMERAS):
+                sd = self.sd_by_sample_chan.get((tok, chan))
+                if sd is None or not (self.root / sd["filename"]).is_file():
+                    return False
+        return True
+
+    def complete_scenes(self, scene_names: List[str], label: str = "") -> List[str]:
+        """Scenes of the list present in the metadata with all keyframe files; prints the counts."""
+        present = [s for s in scene_names if s in self.scenes_by_name]
+        complete = [s for s in present if self.scene_has_files(s)]
+        print(
+            f"[split {label or 'scenes'}] {len(complete)}/{len(scene_names)} scenes complete, "
+            f"{len(present) - len(complete)} missing files, {len(scene_names) - len(present)} not in {self.version}",
+            flush=True,
+        )
+        return complete
+
     def split_sample_tokens(
         self,
         split: str = "mini_train",
@@ -184,6 +204,8 @@ class NuScenesMini:
             scenes = [s for s in MINI_TRAIN_SCENES if s in self.scenes_by_name]
         elif split == "mini_val":
             scenes = [s for s in MINI_VAL_SCENES if s in self.scenes_by_name]
+        elif split in ("val", "val4"):
+            scenes = self.complete_scenes(VAL_SCENES if split == "val" else VAL4_SCENES, label=split)
         elif split == "all":
             scenes = self.scene_names()
         elif split in self.scenes_by_name:
@@ -325,8 +347,15 @@ class NuScenesMini:
         dy = float(last["translation"][1]) - float(first["translation"][1])
         return [round(dx / dt, 4), round(dy / dt, 4)]
 
-    def load_gt(self, sample_token: str) -> List[Dict[str, Any]]:
-        """Offline-only helper converting GT boxes to LIDAR_TOP ``[cx, cy, cz, l, w, h, yaw]``."""
+    def load_gt(
+        self, sample_token: str, category_map: Optional[Dict[str, str]] = None
+    ) -> List[Dict[str, Any]]:
+        """Offline-only helper converting GT boxes to LIDAR_TOP ``[cx, cy, cz, l, w, h, yaw]``.
+
+        ``category_map`` maps nuScenes categories to eval classes (default: the 10 detection
+        classes; ``NUSC_CATEGORY_TO_LT3D`` for the 18 LT3D classes). Unmapped categories are skipped.
+        """
+        cat_map = NUSC_CATEGORY_TO_DET if category_map is None else category_map
         _T_l2e, T_lidar_to_global, _h, _fwd = self._lidar_transforms(sample_token)
         T_global_to_lidar = np.linalg.inv(T_lidar_to_global)
 
@@ -338,7 +367,7 @@ class NuScenesMini:
             cat = self.cat_by_tok.get(inst["category_token"])
             if cat is None:
                 continue
-            det_cls = NUSC_CATEGORY_TO_DET.get(cat["name"])
+            det_cls = cat_map.get(cat["name"])
             if det_cls is None:
                 continue
 
