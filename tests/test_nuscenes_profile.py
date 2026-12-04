@@ -110,6 +110,17 @@ class TestNuScenesProfile(unittest.TestCase):
         parsed_pts, _ = _parse_pcd_bytes(raw)
         self.assertEqual(parsed_pts.shape, (3, 4))
         np.testing.assert_allclose(parsed_pts, pts, atol=1e-5)
+        self.assertIsNone(parsed_calib.T_lidar_to_global)
+
+    def test_nuscenes_pcd_header_keeps_lidar_pose(self) -> None:
+        pts = np.zeros((2, 4), dtype=np.float32)
+        pose = make_T(rot_z(0.7), [1234.5, -987.25, 1.84])
+        calib = NuScenesFrameCalib(lidar_height=1.84, cameras={}, sample_token="tok", T_lidar_to_global=pose)
+        raw = build_nuscenes_pcd_bytes(pts, calib)
+        self.assertIn(b"# NUSCENES_POSE: ", raw)
+        parsed = parse_nuscenes_pcd_header(raw)
+        assert parsed is not None
+        np.testing.assert_allclose(parsed.T_lidar_to_global, pose, atol=1e-6)
 
     def test_five_col_bin_loading_nuscenes_profile(self) -> None:
         arr5 = np.array(

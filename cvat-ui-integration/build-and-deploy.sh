@@ -251,6 +251,14 @@ if [ "$BUILD_UI" -eq 1 ]; then
     echo "[UI 4d/5] Skipping UI rebuild (needs the theme and review tools)."
   fi
 
+  # Global map: all frames of a 3D job stacked in one world frame, with playback and box IDs.
+  # Its button sits in the top bar next to Auto Label, so it applies after the autolabel patch.
+  if [ -f "$SCRIPT_DIR/global-map.patch" ]; then
+    echo "[UI 4e/5] Applying Global map (stacked point clouds, playback, box IDs)..."
+    git -C "$STAGE_DIR" apply --check "$SCRIPT_DIR/global-map.patch"
+    git -C "$STAGE_DIR" apply "$SCRIPT_DIR/global-map.patch"
+  fi
+
   cp "$SCRIPT_DIR/Dockerfile.cvat-ui" "$STAGE_DIR/Dockerfile.cvat-ui"
 
   if [ -n "$STAGE_ONLY_DIR" ]; then

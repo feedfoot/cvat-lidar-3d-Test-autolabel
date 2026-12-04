@@ -219,6 +219,10 @@ def build_nuscenes_pcd_bytes(
     if calib is not None:
         comments.append(f"# NUSCENES_PROFILE: {calib.sample_token or 'unknown'}")
         comments.append(f"# NUSCENES_LIDAR_HEIGHT: {float(calib.lidar_height):.6f}")
+        if calib.T_lidar_to_global is not None:
+            # LIDAR_TOP -> global pose, read by the CVAT global map to stack frames.
+            pose = np.asarray(calib.T_lidar_to_global, dtype=np.float64).reshape(-1)
+            comments.append("# NUSCENES_POSE: " + " ".join(f"{float(v):.12e}" for v in pose))
         for cam_name, cam in calib.cameras.items():
             k_str = " ".join(f"{float(v):.12e}" for v in cam.K.reshape(-1))
             t_str = " ".join(f"{float(v):.12e}" for v in cam.T_lidar_to_cam.reshape(-1))
@@ -258,6 +262,7 @@ def parse_nuscenes_pcd_header(raw: bytes) -> Optional[NuScenesFrameCalib]:
     is_nusc = False
     sample_token = ""
     lidar_height = 1.84
+    pose: Optional[np.ndarray] = None
     ks: Dict[str, np.ndarray] = {}
     ts: Dict[str, np.ndarray] = {}
     whs: Dict[str, Tuple[int, int]] = {}
@@ -270,6 +275,11 @@ def parse_nuscenes_pcd_header(raw: bytes) -> Optional[NuScenesFrameCalib]:
         elif line.startswith("# NUSCENES_LIDAR_HEIGHT:"):
             is_nusc = True
             lidar_height = float(line.split(":", 1)[1].strip())
+        elif line.startswith("# NUSCENES_POSE:"):
+            is_nusc = True
+            vals = [float(x) for x in line.split(":", 1)[1].split()]
+            if len(vals) >= 16:
+                pose = np.array(vals[:16], dtype=np.float64).reshape(4, 4)
         elif line.startswith("# NUSCENES_K_"):
             is_nusc = True
             cam_part, vals_str = line[len("# NUSCENES_K_") :].split(":", 1)
@@ -301,6 +311,7 @@ def parse_nuscenes_pcd_header(raw: bytes) -> Optional[NuScenesFrameCalib]:
         lidar_height=lidar_height,
         cameras=cameras,
         sample_token=sample_token,
+        T_lidar_to_global=pose,
     )
 
 
