@@ -348,6 +348,92 @@ class NuScenesPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(out[2][0].cuboid_points[1], 14.0, delta=0.6)
         self.assertLess(abs(math.degrees(wrap_angle(out[2][0].cuboid_points[5] - math.pi / 2.0))), 8.0)
 
+    @staticmethod
+    def _seq_frame(fidx: int, ego_x: float, boxes_g: list) -> tuple:
+        """One sequence frame: ego at (ego_x, 0) heading +X, cars given as world [x, y, yaw]."""
+        from app.modules.lidar_3d.nuscenes_tracker import FrameCandidate3D
+
+        cal = _make_synthetic_calib()
+        cal.T_lidar_to_global = make_T(np.eye(3, dtype=np.float64), [ego_x, 0.0, 0.0])
+        cal.timestamp = (fidx + 1) * 500_000
+        cands = [
+            FrameCandidate3D(
+                cls_type="car",
+                box7=np.array([x - ego_x, y, -1.0, 4.6, 1.95, 1.65, yaw]),
+                score2d=0.85,
+                fused_conf=0.80,
+                reproj_iou=0.65,
+                num_pts=60,
+                valid_kpts=0,
+                yaw_source="l_shape",
+                flag_color="GREEN",
+                branch_attr="A_vehicle_lshape",
+                camera="CAM_FRONT",
+            )
+            for x, y, yaw in boxes_g
+        ]
+        return fidx, cal, cands
+
+    def test_parked_row_keeps_one_locked_track_per_car(self) -> None:
+        from app.modules.lidar_3d.nuscenes_tracker import NuScenesGlobalTracker
+
+        # Ego drives past a row of parked cars 6 m apart (world x = 20, 26, 32). Detections slide
+        # along the car axis by up to 1.2 m, and car B is first seen the frame car A is missed:
+        # from that frame alone, A -> B looks like one car moving at 12 m/s. Each car is seen
+        # 4+ times, so its track is locked to one place.
+        cars = [20.0, 26.0, 32.0]
+        seen = [
+            {0: -0.6},
+            {1: 0.9},
+            {0: 1.0, 1: -0.5, 2: 0.8},
+            {0: 0.2, 1: 0.4, 2: -1.1},
+            {0: -0.9, 1: 1.2, 2: 0.6},
+            {1: -0.2, 2: 0.1},
+        ]
+        frames_in = [
+            self._seq_frame(f, 2.5 * f, [(cars[k] + dx, 4.0, 0.0) for k, dx in s.items()])
+            for f, s in enumerate(seen)
+        ]
+        out = NuScenesGlobalTracker(NuScenesPipelineConfig()).refine_sequence(frames_in)
+
+        by_car: dict = {}
+        for f, preds in out.items():
+            for p in preds:
+                x_g = p.cuboid_points[0] + 2.5 * f
+                k = min(range(3), key=lambda i: abs(cars[i] - x_g))
+                by_car.setdefault(k, []).append((p.track_id, x_g))
+        tids = [{t for t, _ in by_car[k]} for k in range(3)]
+        for k in range(3):
+            self.assertEqual(len(tids[k]), 1, f"car {k} split over tracks {tids[k]}")
+            xs = [x for _, x in by_car[k]]
+            self.assertLess(max(xs) - min(xs), 1e-6, f"car {k} box moves: {xs}")
+            self.assertLess(abs(xs[0] - cars[k]), 1.0)
+        self.assertEqual(len(set.union(*tids)), 3)
+
+    def test_fast_car_stays_one_track(self) -> None:
+        from app.modules.lidar_3d.nuscenes_tracker import NuScenesGlobalTracker
+
+        # 10 m/s (5 m per frame), detected every frame with along-axis jitter, beside a parked car.
+        jitter = [0.0, 0.5, -0.4, 0.3, -0.5, 0.2]
+        frames_in = [
+            self._seq_frame(f, 0.0, [(5.0 * f + jitter[f], 0.0, 0.0), (15.0, 6.0, 0.0)])
+            for f in range(6)
+        ]
+        out = NuScenesGlobalTracker(NuScenesPipelineConfig()).refine_sequence(frames_in)
+        mover = [min(out[f], key=lambda p: abs(p.cuboid_points[1])) for f in range(6)]
+        self.assertEqual(len({p.track_id for p in mover}), 1)
+        xs = [p.cuboid_points[0] for p in mover]
+        self.assertTrue(all(b - a > 3.0 for a, b in zip(xs, xs[1:])), xs)
+
+    def test_creeping_car_is_not_locked_in_place(self) -> None:
+        from app.modules.lidar_3d.nuscenes_tracker import NuScenesGlobalTracker
+
+        # 1.2 m/s: each step (0.6 m) stays inside the parked gate, the drift does not.
+        frames_in = [self._seq_frame(f, 0.0, [(10.0 + 0.6 * f, 3.0, 0.0)]) for f in range(8)]
+        out = NuScenesGlobalTracker(NuScenesPipelineConfig()).refine_sequence(frames_in)
+        self.assertEqual(len({out[f][0].track_id for f in range(8)}), 1)
+        self.assertGreater(out[7][0].cuboid_points[0] - out[0][0].cuboid_points[0], 3.0)
+
     def test_merger_does_not_falsely_drop_3d_cuboid_tracks(self) -> None:
         from app.core.enums import MergeMode, ShapeType
         from app.core.ir import CanonicalTrack, TrackedKeyframe

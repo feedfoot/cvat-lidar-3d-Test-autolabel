@@ -35,32 +35,96 @@ nên ngưỡng của người cao hơn.
 1. **Đổi sang toạ độ thế giới.** Mỗi hộp được đổi từ toạ độ LiDAR sang toạ độ thế giới bằng pose của
    xe (`T_lidar_to_global`; với dữ liệu không có pose thì dùng ego-motion ước lượng từ point cloud).
    Nhờ vậy xe đứng yên vẫn đứng yên dù xe thu dữ liệu đang chạy.
-2. **Dự đoán vị trí.** Mỗi track đang mở dự đoán vị trí ở frame mới bằng vận tốc không đổi:
-   `vị trí cuối + vận tốc × Δt`. Vận tốc được làm mượt: `0.65 × vận tốc mới + 0.35 × vận tốc cũ`.
-3. **Ghép bằng thuật toán Hungarian, theo nhóm class.** Chỉ ghép trong cùng nhóm (xe, xe 2 bánh,
-   người, cone, barrier). Chi phí của một cặp = `khoảng cách tâm − 1.5 × IoU`. Cặp xa hơn ngưỡng thì
-   không được ghép:
+2. **Ghép bằng thuật toán Hungarian, theo nhóm class.** Chỉ ghép trong cùng nhóm (xe, xe 2 bánh,
+   người, cone, barrier). Xe và xe 2 bánh dùng cách ghép "đứng yên trước" (mục 3); người, cone và
+   barrier dùng cách cũ (mục 4).
+3. **Xe và xe 2 bánh: đứng yên trước** (`_match_static_first`, tắt bằng `tracker_static_first = false`).
+   Mỗi track ở một trong hai chế độ:
+   - **Đứng yên** (mặc định của track mới). Vị trí dự đoán là điểm neo cố định: trung vị có trọng số các
+     vị trí đã thấy, không dùng vận tốc. Cổng ghép là hình elip theo trục xe, không nới khi track mất
+     frame. Track mới chỉ có 1 lần thấy được nới 20%.
+   - **Đang chạy.** Vị trí dự đoán từ vận tốc khớp bình phương tối thiểu trên 4 lần thấy gần nhất. Cổng
+     đặt theo hướng chạy và nới 35% cho mỗi frame mất.
 
-| Nhóm | Ngưỡng ghép |
-| --- | --- |
-| Xe | 3.5 m |
-| Xe 2 bánh | 2.2 m |
-| Người | 1.5 m |
-| Cone, barrier | 1.2 m |
+| Nhóm | Cổng đứng yên (dọc × ngang) | Cổng đang chạy (dọc × ngang) |
+| --- | --- | --- |
+| Xe | 2.0 × 1.4 m | 3.0 × 1.6 m |
+| Xe 2 bánh | 1.3 × 1.0 m | 2.2 × 1.2 m |
 
-   Ngưỡng nới thêm 35% cho mỗi frame track bị mất, để bắt lại vật vừa bị che.
-4. **Vòng đời track.** Track không ghép được tối đa `max_track_age` = 3 frame thì đóng. Hộp không
-   ghép với track nào mở một track mới với ID mới.
-5. **Làm mượt từng track** (`_refine_single_track`):
+   Lý do: khi xe thu dữ liệu chạy qua một xe đỗ, tâm hộp của xe đỗ dao động tới 1.5 m dọc trục và 1.1 m
+   ngang trục (p95 trên nuScenes mini), còn xe đỗ kế bên cách 5–8 m theo hàng. Cách cũ đưa nhiễu này vào
+   vận tốc, nên track trượt dần sang xe kế bên.
+
+   Track đứng yên chuyển sang đang chạy theo một trong hai cách:
+   - **Bước chạy đầu tiên.** Áp dụng cho track có tối đa 3 lần thấy và chưa ghép được ở frame này. Cần một
+     hộp còn trống nằm phía trước theo trục xe: lệch trục ≤ 20°, lệch ngang ≤ 1.2 m, xa hơn cổng đứng
+     yên, tốc độ ≤ 20 m/s (xe 2 bánh: 25°, 0.9 m, 12 m/s). Nhìn trong một frame, hàng xe đỗ trông y hệt
+     một xe đang chạy, vì xe kế bên nằm ngay phía trước trên trục. Vì vậy bước này còn phải được frame sau
+     xác nhận (`_step_confirmed`). Mỗi hộp ở frame sau được gán cho giả thuyết gần nhất trong ba: xe cũ
+     vẫn đỗ, xe mới vẫn đỗ, hoặc một xe chạy tiếp. Bước được nhận khi có hộp hợp với "chạy tiếp" và không
+     hộp nào hợp với "vẫn đỗ".
+   - **Trôi chậm.** Áp dụng cho track có từ 4 lần thấy, khi một đường vận tốc không đổi khớp tốt hơn hẳn
+     một điểm cố định (sai số trung vị dưới một nửa). Cần thêm tốc độ ≥ 0.6 m/s và quãng trôi ≥ 1.2 m
+     (xe 2 bánh: 1.0 m). Cách này bắt xe bò chậm hoặc vừa lăn bánh.
+4. **Người, cone, barrier: cách cũ** (`_match_legacy`). Vị trí dự đoán = vị trí cuối + vận tốc × Δt, vận
+   tốc làm mượt `0.65 × vận tốc mới + 0.35 × vận tốc cũ`. Chi phí của một cặp = `khoảng cách tâm − 1.5 × IoU`.
+   Ngưỡng ghép: người 1.5 m, cone và barrier 1.2 m, nới 35% cho mỗi frame mất. Đã thử cách đứng yên
+   trước cho người: số lần đổi ID trên mini_val tăng từ 66 lên 95–129, nên không dùng.
+5. **Vòng đời track.** Track không ghép được tối đa `max_track_age` = 3 frame thì đóng. Track đứng yên đã
+   thấy từ 3 lần được chờ gấp đôi (6 frame), vì cổng của nó không nới. Hộp không ghép với track nào mở
+   một track mới với ID mới.
+6. **Nối mảnh của xe đỗ** (`_stitch_static_tracks`). Hai track đứng yên cùng nhóm được nối lại khi không
+   có frame chung, điểm neo nằm trong cổng đứng yên của nhau và cùng trục (lệch ≤ 30°). Trường hợp này là
+   một xe bị che lâu hơn tuổi track. Trên mini_val, 20/22 lần nối là đúng một vật.
+7. **Làm mượt từng track** (`_refine_single_track`):
    - Class của track = class được bỏ phiếu nhiều nhất, có trọng số theo số điểm và độ tin cậy.
-   - Track được coi là đứng yên khi tổng dịch chuyển < 0.8 m và tốc độ trung vị < 0.45 m/s. Với track
-     đứng yên, hướng được khoá theo đồng thuận của mọi frame (tính trên góc nhân đôi để coi hướng
-     ngược 180° là cùng một trục), giúp loại các lần lật 90° hoặc 180° lẻ tẻ.
-   - Vị trí được làm mượt bằng bộ làm mượt RTS (Kalman chạy xuôi rồi chạy ngược).
+   - Track ở chế độ đứng yên có từ 4 lần thấy được coi là đứng yên. Track ngắn hơn, và track của nhóm
+     dùng cách cũ, dùng phép thử dịch chuyển: tổng dịch chuyển < 0.8 m và tốc độ trung vị < 0.45 m/s.
+     Track ngắn có thể là một mảnh của xe đang chạy nên không khoá ngay.
+   - Mọi frame của track đứng yên lấy cùng một vị trí (trung vị có trọng số) và cùng một hướng. Hướng
+     lấy theo đồng thuận của mọi frame, tính trên góc nhân đôi để coi hướng ngược 180° là cùng một trục,
+     giúp loại các lần lật 90° lẻ tẻ.
+   - Vị trí của track đang chạy được làm mượt bằng bộ làm mượt RTS (Kalman chạy xuôi rồi chạy ngược).
    - Lỗ hổng tối đa 2 frame được lấp bằng nội suy.
-6. **Gộp track trùng.** Hai track cùng nhóm trùng nhau trên ≥ 50% số frame cùng xuất hiện (xe: tâm
+8. **Gộp track trùng.** Hai track cùng nhóm trùng nhau trên ≥ 50% số frame cùng xuất hiện (xe: tâm
    cách < 1.3 m, nhóm khác: < 0.55 m) thì giữ track nặng ký hơn.
-7. **Lọc lần cuối** bằng bước gộp hộp ở mục 1, có tính số lần track đã khớp.
+9. **Lọc lần cuối** bằng bước gộp hộp ở mục 1, có tính số lần track đã khớp.
+
+### Kết quả của ghép "đứng yên trước"
+
+Xe (car, truck, bus, trailer, construction_vehicle) trên mini_val, 2 scene không dùng để chỉnh, 81 frame,
+đo trên prelabel cuối (sau mục 3 và 4). Mỗi hộp dự đoán được ghép với hộp GT cùng class gần nhất trong
+2 m, rồi so ID track với instance của nuScenes.
+
+| | Đổi ID | Mảnh / vật | Độ thuần | Xe đỗ bị trôi* | Mảnh / xe chạy |
+| --- | --- | --- | --- | --- | --- |
+| Trước | 112 | 1.99 | 0.919 | 58 / 94 | 3.00 |
+| Sau | 40 | 1.31 | 0.989 | 15 / 95 | 1.54 |
+
+\* Xe đỗ trong GT mà track của nó lẫn vật khác, hoặc có hộp lệch hơn 1 m khỏi trung vị của track.
+
+| | Precision | Recall | Tâm lệch (trung vị) | Tâm < 0.5 m | BEV IoU ≥ 0.7 | 3D IoU ≥ 0.5 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Trước | 0.79 | 0.60 | 0.30 m | 66% | 49% | 50% |
+| Sau | 0.84 | 0.63 | 0.22 m | 86% | 73% | 66% |
+
+Eval chuẩn của dự án (`scripts/nuscenes_tune_eval.py --stage eval`, mọi class):
+
+| Tập | | mAP | NDS_proxy | Precision | Recall | F1 @ 2 m | mATE |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| mini_val | Trước | 0.403 | 0.416 | 0.799 | 0.620 | 0.698 | 0.362 m |
+| mini_val | Sau | 0.443 | 0.453 | 0.829 | 0.634 | 0.718 | 0.272 m |
+| scene-0061, 39 frame | Trước | 0.288 | 0.323 | 0.719 | 0.459 | 0.560 | 0.495 m |
+| scene-0061, 39 frame | Sau | 0.295 | 0.332 | 0.719 | 0.458 | 0.559 | 0.457 m |
+
+Xe đỗ (n ≈ 1150 hộp) được lợi nhiều nhất: BEV IoU ≥ 0.7 tăng từ 48% lên 73%. Xe chạy (n = 107) giữ
+nguyên (63% → 64%). Trên 10 frame đầu của scene-0061, BEV IoU ≥ 0.7 của xe tăng từ 74% lên 80%.
+
+Hướng xe: hộp lệch ≤ 15° tăng từ 41% lên 46%, lệch 90° giảm từ 12% xuống 5%, nhưng lật 180° tăng từ
+28% lên 43%. Với xe đỗ, bộ fit hộp đoán sai chiều trước/sau khoảng 42% số lần, và thường sai giống nhau
+trong cùng một xe. Phiếu bầu của track vì vậy khoá cả track vào chiều sai. Trước đây track bị cắt vụn nên
+lỗi này chia đều giữa các frame; bây giờ một xe hoặc đúng chiều cả track, hoặc lật cả track. Vì thế
+mAOE của eval chuẩn trên mini_val tăng từ 1.25 lên 1.32 rad.
 
 ## 3. Tinh chỉnh theo frame neo
 
