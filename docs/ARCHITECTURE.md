@@ -14,7 +14,7 @@ flowchart TD
     subgraph App ["Docker Sidecar Backend (cvat_autolabel:8766 behind Traefik)"]
         API["FastAPI Control Plane & RunStore"]
         REG["Capability Registry (det_lidar_3d ONLY)"]
-        MOD["app/modules/lidar_3d/<br/>(Pose-Frustum-3D, nuScenes LiDAR-First, 360° LiDAR-Only)"]
+        MOD["app/modules/lidar_3d/<br/>(nuScenes LIDAR_TOP + 6 cameras, LiDAR-First)"]
         MERGER["Validator, 3D BEV Dedup & Surgical Merger"]
         API --> REG --> MOD --> MERGER
     end

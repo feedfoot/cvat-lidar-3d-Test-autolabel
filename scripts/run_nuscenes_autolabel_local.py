@@ -65,8 +65,6 @@ def main() -> int:
                 "module_id": "det_lidar_3d",
                 "backend_type": "local",
                 "params": {
-                    "sensor_profile": "nuscenes",
-                    "inference_mode": "auto",
                     "output_mode": args.output_mode,
                     "confidence": args.confidence,
                 },

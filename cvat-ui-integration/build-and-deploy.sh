@@ -303,7 +303,7 @@ if [ "$USE_GPU" -eq 1 ]; then
 fi
 
 POSE_FRUSTUM_HOST_DIR="${AUTOLABEL_POSE_FRUSTUM_HOST_DIR:-}"
-if [ -z "$POSE_FRUSTUM_HOST_DIR" ] && [ ! -f "$AUTOLABEL_ROOT/pose_frustum/box_fitting/dual_branch_pipeline.py" ]; then
+if [ -z "$POSE_FRUSTUM_HOST_DIR" ] && [ ! -f "$AUTOLABEL_ROOT/pose_frustum/box_fitting/l_shape_fitter.py" ]; then
   if [ -d "$AUTOLABEL_ROOT/pose-frustum-3d/pose_frustum" ]; then
     POSE_FRUSTUM_HOST_DIR="$AUTOLABEL_ROOT/pose-frustum-3d"
   elif [ -d "$AUTOLABEL_ROOT/../pose-frustum-3d/pose_frustum" ]; then

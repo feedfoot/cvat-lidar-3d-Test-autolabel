@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Offline nuScenes GT prior extraction, 2D detection caching, baseline eval, and tuning.
+"""Offline nuScenes GT prior extraction, 2D detection caching, tuning, and evaluation.
 
 Strictly separates train/val splits:
 - ``priors`` & ``tune`` run ONLY on ``mini_train`` (8 scenes).
-- ``baseline`` & ``eval`` report held-out ``mini_val`` (``scene-0103``, ``scene-0916``)
+- ``eval`` reports held-out ``mini_val`` (``scene-0103``, ``scene-0916``)
   plus ``scene-0061`` (first 10 frames matching CVAT Task #56).
 """
 
@@ -50,7 +50,6 @@ from app.modules.lidar_3d.nuscenes_pipeline import (
 from app.modules.lidar_3d.nuscenes_tracker import NuScenesGlobalTracker, apply_strict_non_overlap_nms
 from app.modules.lidar_3d.nuscenes_profile import (
     NUSC_DET_CLASSES,
-    NuScenesMultiCamPoseFrustumEngine,
     parse_nuscenes_pcd_header,
 )
 from app.modules.lidar_3d.pose_frustum_runner import CuboidPrediction3D
@@ -247,39 +246,6 @@ def _evaluate_pipeline_tokens(
     metrics = evaluate_nuscenes(preds_by_frame, gts_by_frame)
     metrics["temporal_and_overlap"] = evaluate_temporal_and_overlap(ordered_preds, ordered_calibs)
     return metrics
-
-
-def stage_baseline(ds: NuScenesMini, out_dir: Path) -> None:
-    """Evaluate legacy ``NuScenesMultiCamPoseFrustumEngine`` on mini_val and scene-0061 (10f)."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    weights_dir = PROJECT_ROOT / "weights"
-    engine = NuScenesMultiCamPoseFrustumEngine(
-        project_root=PROJECT_ROOT,
-        seg_weights=weights_dir / "yolov8s-seg.pt",
-        pose_weights=weights_dir / "yolov8s-pose.pt",
-        confidence=0.30,
-    )
-
-    for tag, tokens in (
-        ("scene0061_10f", ds.scene_sample_tokens("scene-0061", max_samples=10)),
-        ("mini_val", ds.split_sample_tokens("mini_val")),
-    ):
-        engine.reset_tracking()
-        preds_by_frame: Dict[str, List[Dict[str, Any]]] = {}
-        gts_by_frame: Dict[str, List[Dict[str, Any]]] = {}
-        last_scene = None
-        for fidx, tok in enumerate(tokens):
-            smp = ds.load_sample(tok, load_images=True)
-            if smp.scene_name != last_scene:
-                engine.reset_tracking()
-                last_scene = smp.scene_name
-            preds = engine.predict(fidx, smp.points, smp.calib, smp.images)
-            preds_by_frame[tok] = _preds_to_eval_dicts(preds)
-            gts_by_frame[tok] = ds.load_gt(tok)
-
-        metrics = evaluate_nuscenes(preds_by_frame, gts_by_frame)
-        print(format_eval_table(metrics, title=f"Legacy Baseline ({tag})"))
-        (out_dir / f"baseline_{tag}.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
 
 def _load_priors_into_cfg(cfg: NuScenesPipelineConfig, out_dir: Path) -> None:
@@ -587,6 +553,7 @@ def stage_eval(ds: NuScenesMini, out_dir: Path, cache_dir: Path, vru_heading_mod
             print(f"  full       : {_flip_line(full.get('flip_vru', {}))}")
             print(f"  {vru_heading_mode:<11}: {_flip_line(metrics.get('flip_vru', {}))}")
 
+        # baseline_<tag>.json: metrics of the retired per-camera Dual-Branch engine, kept from older runs.
         base_path = out_dir / f"baseline_{tag}.json"
         if base_path.is_file():
             base = json.loads(base_path.read_text(encoding="utf-8"))
@@ -599,11 +566,11 @@ def stage_eval(ds: NuScenesMini, out_dir: Path, cache_dir: Path, vru_heading_mod
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="nuScenes offline GT priors, cache, baseline & tuning.")
+    parser = argparse.ArgumentParser(description="nuScenes offline GT priors, cache, tuning & eval.")
     parser.add_argument(
         "--stage",
         required=True,
-        choices=["priors", "cache", "baseline", "tune", "eval"],
+        choices=["priors", "cache", "tune", "eval"],
     )
     parser.add_argument("--dataroot", type=Path, default=PROJECT_ROOT / "datasets" / "nuscenes")
     parser.add_argument("--version", default="v1.0-mini")
@@ -624,8 +591,6 @@ def main() -> int:
         stage_priors(ds, args.out_dir)
     elif args.stage == "cache":
         stage_cache(ds, args.cache_dir, split=args.split, max_samples_per_scene=args.max_samples_per_scene)
-    elif args.stage == "baseline":
-        stage_baseline(ds, args.out_dir)
     elif args.stage == "tune":
         stage_tune(ds, args.out_dir, args.cache_dir)
     elif args.stage == "eval":

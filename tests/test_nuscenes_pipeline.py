@@ -442,7 +442,7 @@ class NuScenesPipelineTests(unittest.TestCase):
                 adapter.predict_sequence(
                     frames,
                     meta,
-                    {"sensor_profile": "nuscenes", "output_mode": "tracks"},
+                    {"output_mode": "tracks"},
                     BackendType.LOCAL,
                     local_models,
                     on_frame_complete=lambda fidx, _recs: events.append(("frame", fidx)),
@@ -595,150 +595,8 @@ class NuScenesPipelineTests(unittest.TestCase):
             self.assertGreaterEqual(float(seq_out[fidx][0].cuboid_points[6]), 9.2)
             self.assertAlmostEqual(float(seq_out[fidx][0].cuboid_points[1]), 7.0, delta=0.15)
 
-    def test_uncalibrated_multicam_1080p_task_falls_back_to_360_lidar_only(self) -> None:
-        import cv2
-        from app.modules.lidar_3d.pose_frustum_runner import PoseFrustum3DEngine
-
-        ground = _sample_ground_plane(1600)
-        # Car at (3, 12), Bus at (-3, -28), plus ego hood noise within r < 2.2m
-        rng = np.random.default_rng(77)
-        x_g = rng.uniform(-12.0, 12.0, size=1200)
-        y_g = rng.uniform(-38.0, 22.0, size=1200)
-        z_g = np.full(1200, -1.73) + rng.normal(0.0, 0.02, size=1200)
-        ground = np.column_stack([x_g, y_g, z_g, np.ones(1200)]).astype(np.float32)
-
-        car_pts = _sample_box_points(3.0, 12.0, -0.95, 1.9, 4.6, 1.55, n=120)
-        bus_pts = _sample_box_points(-3.0, -28.0, -0.2, 2.7, 12.0, 3.1, n=800)
-        ego_noise = _sample_box_points(0.0, 1.0, -0.9, 0.7, 0.7, 1.6, n=45)
-        pts = np.vstack([ground, car_pts, bus_pts, ego_noise])
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            pc_path = tmp_dir / "frame_000001.pcd"
-            header = (
-                "# .PCD v0.7 - Point Cloud Data file format\n"
-                "VERSION 0.7\n"
-                "FIELDS x y z intensity\n"
-                "SIZE 4 4 4 4\n"
-                "TYPE F F F F\n"
-                "COUNT 1 1 1 1\n"
-                f"WIDTH {len(pts)}\n"
-                "HEIGHT 1\n"
-                "VIEWPOINT 0 0 0 1 0 0 0\n"
-                f"POINTS {len(pts)}\n"
-                "DATA binary\n"
-            ).encode("ascii")
-            pc_path.write_bytes(header + np.ascontiguousarray(pts, dtype=np.float32).tobytes())
-
-            blank_1080 = np.zeros((1020, 1920, 3), dtype=np.uint8)
-            cv2.imwrite(str(tmp_dir / "frame_000001_context.jpg"), blank_1080)
-            cv2.imwrite(str(tmp_dir / "frame_000001_context_cam01.jpg"), blank_1080)
-            cv2.imwrite(str(tmp_dir / "frame_000001_context_cam03.jpg"), blank_1080)
-
-            eng = PoseFrustum3DEngine(
-                project_root=PROJECT_ROOT,
-                seg_weights=PROJECT_ROOT / "weights" / "yolov8s-seg.pt",
-                pose_weights=PROJECT_ROOT / "weights" / "yolov8s-pose.pt",
-                confidence=0.30,
-            )
-            preds = eng.predict_pointcloud(0, pc_path, mode="auto")
-            self.assertGreaterEqual(len(preds), 2)
-            self.assertTrue(all(p.track_id == 0 for p in preds))
-            for p in preds:
-                self.assertGreaterEqual(math.hypot(p.cuboid_points[0], p.cuboid_points[1]), 2.2)
-
-            has_car = any(
-                p.cls_type in ("Car", "Van") and math.hypot(p.cuboid_points[0] - 3.0, p.cuboid_points[1] - 12.0) < 1.5
-                for p in preds
-            )
-            has_bus = any(
-                p.cls_type == "Bus"
-                and math.hypot(p.cuboid_points[0] - (-3.0), p.cuboid_points[1] - (-28.0)) < 1.5
-                and p.cuboid_points[6] >= 9.0
-                for p in preds
-            )
-            self.assertTrue(has_car, f"Expected Car near (3,12), got {[(p.cls_type, p.cuboid_points[:2], p.cuboid_points[6]) for p in preds]}")
-            self.assertTrue(has_bus, f"Expected Bus near (-3,-28), got {[(p.cls_type, p.cuboid_points[:2], p.cuboid_points[6]) for p in preds]}")
-
-    def test_lidar_only_front_rear_disambiguation_without_calibration(self) -> None:
-        from app.modules.lidar_3d.pose_frustum_runner import ensure_pose_frustum_on_path, lidar_only_cuboids
-
-        ensure_pose_frustum_on_path(PROJECT_ROOT)
-        rng = np.random.default_rng(2026)
-
-        def _make_sedan(cx: float, cy: float, facing_sign: float) -> np.ndarray:
-            """Create a 4.5m x 1.85m sedan along Y with low front hood (+facing_sign) and high rear roof."""
-            # Front hood (1.5m, low z=0.80m) + cabin/roof (2.0m, z=1.45m) + rear trunk (1.0m, z=1.18m)
-            gz = -1.73
-            hood = np.column_stack([
-                rng.uniform(cx - 0.9, cx + 0.9, 100),
-                rng.uniform(cy + facing_sign * 0.75, cy + facing_sign * 2.25, 100) if facing_sign > 0 else rng.uniform(cy - 2.25, cy - 0.75, 100),
-                rng.uniform(gz + 0.25, gz + 0.82, 100),
-                np.ones(100),
-            ])
-            cabin = np.column_stack([
-                rng.uniform(cx - 0.9, cx + 0.9, 140),
-                rng.uniform(cy - 1.25, cy + 0.75, 140) if facing_sign > 0 else rng.uniform(cy - 0.75, cy + 1.25, 140),
-                rng.uniform(gz + 0.25, gz + 1.48, 140),
-                np.ones(140),
-            ])
-            trunk = np.column_stack([
-                rng.uniform(cx - 0.9, cx + 0.9, 90),
-                rng.uniform(cy - 2.25, cy - 1.25, 90) if facing_sign > 0 else rng.uniform(cy + 1.25, cy + 2.25, 90),
-                rng.uniform(gz + 0.25, gz + 1.18, 90),
-                np.ones(90),
-            ])
-            return np.vstack([hood, cabin, trunk]).astype(np.float32)
-
-        x_g = rng.uniform(-16.0, 12.0, size=1400)
-        y_g = rng.uniform(-25.0, 5.0, size=1400)
-        z_g = np.full(1400, -1.73) + rng.normal(0.0, 0.02, size=1400)
-        ground = np.column_stack([x_g, y_g, z_g, np.ones(1400)]).astype(np.float32)
-
-        # Car 1: dense sedan facing -Y at (2.5, -10.0)
-        car_neg = _make_sedan(2.5, -10.0, facing_sign=-1.0)
-        # Car 2: symmetric/partial box in adjacent same lane at (-0.5, -9.0) -> inherits -Y via Stage 2
-        car_ambig = _sample_box_points(-0.5, -9.0, -1.0, 1.85, 3.8, 1.42, n=120)
-        # Car 3: oncoming dense sedan facing +Y in far opposite lane at (-10.0, -12.0)
-        car_pos = _make_sedan(-10.0, -12.0, facing_sign=+1.0)
-
-        pts = np.vstack([ground, car_neg, car_ambig, car_pos])
-        preds = lidar_only_cuboids(pts, sensor_height=1.73, confidence=0.30)
-
-        def _find(tx: float, ty: float):
-            cands = [p for p in preds if math.hypot(p.cuboid_points[0] - tx, p.cuboid_points[1] - ty) < 1.8]
-            self.assertTrue(cands, f"Missing car near ({tx},{ty}); got {[(p.cls_type, p.cuboid_points[:2], p.cuboid_points[5]) for p in preds]}")
-            return cands[0]
-
-        p_neg = _find(2.5, -10.0)
-        p_amb = _find(-0.5, -9.0)
-        p_pos = _find(-10.0, -12.0)
-
-        self.assertLess(math.sin(p_neg.cuboid_points[5]), -0.8, f"Expected -Y heading for (2.5,-10), got yaw={math.degrees(p_neg.cuboid_points[5]):.1f}°")
-        self.assertLess(math.sin(p_amb.cuboid_points[5]), -0.8, f"Expected -Y heading via neighbor consensus for (-0.5,-9), got yaw={math.degrees(p_amb.cuboid_points[5]):.1f}°")
-        self.assertGreater(math.sin(p_pos.cuboid_points[5]), 0.8, f"Expected +Y heading for oncoming (-10,-12), got yaw={math.degrees(p_pos.cuboid_points[5]):.1f}°")
-
     def test_sparse_vehicles_dropped_by_min_vehicle_points(self) -> None:
-        from app.modules.lidar_3d.pose_frustum_runner import ensure_pose_frustum_on_path, lidar_only_cuboids
-
-        ensure_pose_frustum_on_path(PROJECT_ROOT)
-        rng = np.random.default_rng(314)
-        x_g = rng.uniform(-15.0, 15.0, size=1200)
-        y_g = rng.uniform(-30.0, 30.0, size=1200)
-        z_g = np.full(1200, -1.73) + rng.normal(0.0, 0.02, size=1200)
-        ground = np.column_stack([x_g, y_g, z_g, np.ones(1200)]).astype(np.float32)
-
-        # Dense car (140 pts) kept; sparse car (22 pts) dropped when min_vehicle_pts=50
-        dense_car = _sample_box_points(3.0, 10.0, -1.0, 1.9, 4.4, 1.5, n=140)
-        sparse_car = _sample_box_points(-6.0, 18.0, -1.0, 1.8, 3.6, 1.45, n=22)
-        pts = np.vstack([ground, dense_car, sparse_car])
-
-        preds = lidar_only_cuboids(pts, sensor_height=1.73, confidence=0.30, min_vehicle_pts=50)
-        cars = [p for p in preds if p.cls_type in ("Car", "Van")]
-        self.assertEqual(len(cars), 1)
-        self.assertLess(math.hypot(cars[0].cuboid_points[0] - 3.0, cars[0].cuboid_points[1] - 10.0), 1.5)
-
-        # Also check nuScenes pipeline respects config.min_vehicle_pts
+        # A sparse vehicle (18 pts) is dropped when config.min_vehicle_pts = 50.
         calib = _make_synthetic_calib()
         cfg = NuScenesPipelineConfig()
         cfg.min_vehicle_pts = 50

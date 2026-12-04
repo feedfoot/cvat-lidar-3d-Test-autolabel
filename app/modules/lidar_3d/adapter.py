@@ -1,4 +1,4 @@
-"""3D LiDAR cuboid detection adapter backed by Pose-Frustum-3D (native) or optional isolated worker."""
+"""3D LiDAR cuboid detection adapter for nuScenes (LIDAR_TOP + 6 cameras), or an optional isolated worker."""
 
 from __future__ import annotations
 
@@ -28,17 +28,12 @@ from app.modules.lidar_3d.nuscenes_tracker import FrameCandidate3D, NuScenesGlob
 from app.modules.lidar_3d.nuscenes_profile import (
     NUSC_CAMERAS,
     NuScenesFrameCalib,
-    NuScenesMultiCamPoseFrustumEngine,
     load_nuscenes_sidecar,
-    load_nuscenes_sidecar_index,
     parse_nuscenes_pcd_header,
 )
 from app.modules.lidar_3d.pose_frustum_runner import (
     CuboidPrediction3D,
-    PoseFrustum3DEngine,
-    ensure_pose_frustum_on_path,
     find_pose_frustum_root,
-    lidar_only_cuboids,
     load_pointcloud_and_calib,
 )
 from app.modules.lidar_3d.ego_motion import bev_keypoints, estimate_sequence_poses
@@ -109,10 +104,10 @@ def _prelabel_attributes(pred: CuboidPrediction3D) -> Dict[str, str]:
 
 
 class Lidar3DDetectionAdapter(ModuleAdapter):
-    """3D Point Cloud cuboid adapter powered by Pose-Frustum-3D (with optional isolated worker override)."""
+    """nuScenes 3D cuboid adapter: LIDAR_TOP + 6 surround cameras (with optional isolated worker override)."""
 
     module_id = "det_lidar_3d"
-    display_name = "3D Object Detection / Cuboids (Pose-Frustum-3D / LiDAR)"
+    display_name = "3D Object Detection / Cuboids (nuScenes LiDAR + Cameras)"
     method = AnnotationMethod.DETECTION_3D
     supported_data_types = [DataType.POINTCLOUD_3D]
     supported_backends = [BackendType.LOCAL]
@@ -120,24 +115,6 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
     uses_sequential_pipeline = True
 
     _PARAMETERS = [
-        ParameterSpec(
-            name="sensor_profile",
-            label="Sensor / Dataset Profile",
-            type="select",
-            default="auto",
-            options=["auto", "kitti", "nuscenes"],
-            description="Selects KITTI forward-facing Velodyne or nuScenes 360-degree 6-camera LIDAR_TOP calibration & projection.",
-            when_to_use="Keep 'auto' to detect nuScenes vs KITTI automatically, or force 'nuscenes' for nuScenes tasks.",
-        ),
-        ParameterSpec(
-            name="inference_mode",
-            label="3D Fusion Mode",
-            type="select",
-            default="auto",
-            options=["auto", "multimodal_only", "lidar_only"],
-            description="Auto runs Pose-Frustum-3D Dual-Branch when CVAT context_image exists and falls back to LiDAR-only L-Shape otherwise.",
-            when_to_use="Keep 'auto' for general CVAT 3D tasks; use 'lidar_only' for pure point clouds without camera images.",
-        ),
         ParameterSpec(
             name="output_mode",
             label="CVAT Output Structure",
@@ -171,8 +148,8 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             min=0.0,
             max=0.95,
             step=0.05,
-            description="Global minimum confidence floor (0.0 uses tuned per-class thresholds on nuScenes, 0.32 default on KITTI).",
-            when_to_use="Leave at 0.0 for nuScenes tuned per-class thresholds, or raise to filter low-confidence cuboids.",
+            description="Global minimum confidence floor (0.0 uses the tuned per-class thresholds).",
+            when_to_use="Leave at 0.0 for the tuned per-class thresholds, or raise to filter low-confidence cuboids.",
         ),
         ParameterSpec(
             name="min_vehicle_points",
@@ -182,7 +159,7 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             min=0,
             max=500,
             step=5,
-            description="Drop vehicle cuboids with fewer than N LiDAR points (0 = auto: 50+ pts in LiDAR-only mode, tuned defaults on nuScenes/KITTI).",
+            description="Drop vehicle cuboids with fewer than N LiDAR points (0 = tuned default).",
             when_to_use="Leave at 0 for auto filtering, or set e.g. 30-100 to skip sparse/far vehicles.",
         ),
         ParameterSpec(
@@ -200,7 +177,7 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             default="full",
             options=["full", "simplified"],
             description=(
-                "How pedestrian / cyclist heading is decided from the pose (nuScenes 6-camera profile). "
+                "How pedestrian / cyclist heading is decided from the pose. "
                 "full: 17-keypoint 3D pose box fitter. simplified: the pose decides only the heading, "
                 "lifting shoulders and hips to 3D when the person is near (< 15 m) and using 2D shoulder "
                 "order + nose side against the camera ray (8 directions) when far."
@@ -216,31 +193,12 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             when_to_use="Keep enabled on sequential LiDAR frames.",
         ),
         ParameterSpec(
-            name="sensor_height",
-            label="LiDAR Sensor Height (m)",
-            type="float",
-            default=1.73,
-            min=0.50,
-            max=3.50,
-            step=0.05,
-            description="Nominal LiDAR height above ground plane for RANSAC ground removal (KITTI default: 1.73m).",
-            when_to_use="Adjust if your vehicle's LiDAR roof mount is higher/lower than KITTI (1.73m).",
-        ),
-        ParameterSpec(
             name="include_heading_pointer",
             label="Include 3D Heading Arrow Cuboid",
             type="bool",
             default=False,
             description="Adds a thin auxiliary cuboid protruding from each object's front face to visualize yaw.",
             when_to_use="Leave off for clean benchmark labels; enable when visually reviewing heading direction.",
-        ),
-        ParameterSpec(
-            name="calib_path",
-            label="Custom KITTI Calibration File (optional)",
-            type="string",
-            default="",
-            description="Optional local path to a KITTI calib.txt file overriding embedded .pcd # CALIB_* headers.",
-            when_to_use="Leave blank to use embedded .pcd calibration headers or default KITTI calibration.",
         ),
     ]
 
@@ -305,16 +263,6 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             )
         return True, ""
 
-    def _resolve_weights(self, local_models: LocalModelManager) -> Tuple[Path, Path]:
-        pf_root = find_pose_frustum_root(local_models.settings.project_root)
-        seg_w = local_models.settings.weights_dir / "yolov8s-seg.pt"
-        pose_w = local_models.settings.weights_dir / "yolov8s-pose.pt"
-        if not seg_w.is_file() and pf_root is not None:
-            seg_w = pf_root / "weights" / "yolov8s-seg.pt"
-        if not pose_w.is_file() and pf_root is not None:
-            pose_w = pf_root / "weights" / "yolov8s-pose.pt"
-        return seg_w, pose_w
-
     def _has_explicit_worker_override(self) -> bool:
         if self._worker_python is not None or self._worker_script is not None:
             return True
@@ -345,12 +293,12 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             module_id=self.module_id,
             display_name=self.display_name,
             description=(
-                "Dual-Branch Pose-Frustum-3D cuboid detector supporting KITTI and nuScenes 6-camera 360° "
-                "(Branch A: L-Shape vehicles; Branch B: Pose-Guided 3D VRU + 3D MOT) with LiDAR-only fallback."
+                "nuScenes 360° cuboid detector: LIDAR_TOP + 6 surround cameras "
+                "(L-Shape vehicles, pose-guided pedestrian / cyclist heading, global 3D MOT)."
             ),
             when_to_use=(
-                "Use on exterior 3D LiDAR CVAT tasks (KITTI or nuScenes .pcd/.bin, with or without related RGB context images) "
-                "to generate 3D cuboid shapes or tracks."
+                "Use on nuScenes CVAT 3D tasks where every frame carries its calibration and the six "
+                "camera images, to generate 3D cuboid shapes or tracks."
             ),
             method=self.method,
             supported_data_types=self.supported_data_types,
@@ -410,42 +358,11 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             matched_labels=matched,
             warnings=warnings,
             summary=(
-                f"Pose-Frustum-3D ready: matched {len(matched)} CVAT label(s): {', '.join(matched)}."
+                f"nuScenes pipeline ready: matched {len(matched)} CVAT label(s): {', '.join(matched)}."
                 if matched
                 else "No matching 3D cuboid labels found on CVAT task."
             ),
         )
-
-    def _is_nuscenes(
-        self,
-        task_meta: TaskMetadata,
-        params: Dict[str, Any],
-        local_models: LocalModelManager,
-        first_pc_path: Optional[Path] = None,
-    ) -> bool:
-        profile = str(params.get("sensor_profile") or "auto").strip().lower()
-        if profile == "nuscenes":
-            return True
-        if profile == "kitti":
-            return False
-
-        project_root = local_models.settings.project_root
-        sidecar_idx = load_nuscenes_sidecar_index(project_root)
-        if sidecar_idx:
-            for fname in task_meta.frame_names.values():
-                if _strip_pc_stem(fname) in sidecar_idx:
-                    return True
-        if first_pc_path is not None and first_pc_path.is_file():
-            try:
-                head = first_pc_path.read_bytes()[:4096]
-                if b"# NUSCENES_" in head:
-                    return True
-            except OSError:
-                pass
-        tname = task_meta.task_name.lower()
-        if "nuscenes" in tname or "nusc" in tname:
-            return True
-        return False
 
     @staticmethod
     def _collect_nuscenes_camera_images(pc_path: Path) -> Dict[str, np.ndarray]:
@@ -504,6 +421,23 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
                 calib.ego_forward_xy = sidecar.ego_forward_xy
         return calib
 
+    @staticmethod
+    def _require_full_frame(
+        fidx: int,
+        fpath: Path,
+        calib: Optional[NuScenesFrameCalib],
+        cam_images: Dict[str, np.ndarray],
+    ) -> None:
+        """Every frame needs its calibration and camera images; there is no LiDAR-only fallback."""
+        if calib is None or not calib.cameras:
+            raise ConfigurationError(
+                f"Frame {fidx} ({fpath.name}) has no nuScenes calibration (# NUSCENES_* .pcd header or sidecar)."
+            )
+        if not cam_images:
+            raise ConfigurationError(
+                f"Frame {fidx} ({fpath.name}) has no camera images (<frame>_context_CAM_*.jpg)."
+            )
+
     def _predict_nuscenes_frame(
         self,
         fidx: int,
@@ -511,7 +445,7 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
         task_meta: TaskMetadata,
         params: Dict[str, Any],
         local_models: LocalModelManager,
-        nusc_bundle: Optional[Tuple[NuScenesDetector2D, NuScenesFrustumPipeline]],
+        nusc_bundle: Tuple[NuScenesDetector2D, NuScenesFrustumPipeline],
     ) -> List[CuboidPrediction3D]:
         project_root = local_models.settings.project_root
         points_n, _ = load_pointcloud_and_calib(fpath, profile="nuscenes")
@@ -521,38 +455,8 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
         calib = self._load_nuscenes_frame_calib(project_root, fidx, fpath, task_meta)
 
         cam_images = self._collect_nuscenes_camera_images(fpath)
-        mode = str(params.get("inference_mode") or "auto")
+        self._require_full_frame(fidx, fpath, calib, cam_images)
         confidence = float(params.get("confidence", 0.0) or 0.0)
-        include_heading = bool(params.get("include_heading_pointer", False))
-        sensor_height = calib.lidar_height if calib is not None else float(params.get("sensor_height", 1.84))
-
-        if mode == "lidar_only" or (mode == "auto" and (calib is None or not cam_images)):
-            if mode == "auto" and (calib is None or not cam_images):
-                logger.warning(
-                    "nuScenes frame %s (%s): missing calib or camera images; using LiDAR-only L-Shape fallback.",
-                    fidx,
-                    fpath.name,
-                )
-            ensure_pose_frustum_on_path(project_root)
-            min_veh_pts = max(0, int(params.get("min_vehicle_points") or 0))
-            return lidar_only_cuboids(
-                points_n,
-                sensor_height=sensor_height,
-                confidence=(confidence if confidence > 0.0 else 0.30),
-                include_heading=include_heading,
-                x_range=(-50.0, 50.0),
-                y_range=(-50.0, 50.0),
-                eps=0.65,
-                min_samples=6,
-                min_cluster_pts=10,
-                min_vehicle_pts=(min_veh_pts if min_veh_pts > 0 else 50),
-            )
-
-        if calib is None or not cam_images:
-            raise ConfigurationError(
-                f"nuScenes multimodal_only requires calibration and surround camera images for frame {fidx}."
-            )
-        assert nusc_bundle is not None
         det2d, pipeline = nusc_bundle
         dets_by_cam = {cam_name: det2d.detect_image(img) for cam_name, img in cam_images.items()}
         return pipeline.process(
@@ -588,46 +492,6 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
         )
         pipeline = NuScenesFrustumPipeline(project_root, config=cfg)
         return det2d, pipeline
-
-    def _build_nuscenes_engine(
-        self,
-        params: Dict[str, Any],
-        local_models: LocalModelManager,
-    ) -> NuScenesMultiCamPoseFrustumEngine:
-        seg_w, pose_w = self._resolve_weights(local_models)
-        return NuScenesMultiCamPoseFrustumEngine(
-            project_root=local_models.settings.project_root,
-            seg_weights=seg_w,
-            pose_weights=pose_w,
-            confidence=float(params.get("confidence", 0.30) or 0.30),
-            enable_pose_branch=bool(params.get("enable_pose_branch", True)),
-            enable_anti_flip=bool(params.get("enable_anti_flip", True)),
-            include_heading_pointer=bool(params.get("include_heading_pointer", False)),
-        )
-
-    def _build_engine(
-        self,
-        params: Dict[str, Any],
-        local_models: LocalModelManager,
-    ) -> PoseFrustum3DEngine:
-        seg_w, pose_w = self._resolve_weights(local_models)
-        calib_raw = str(params.get("calib_path") or "").strip()
-        calib_p = Path(calib_raw).expanduser() if calib_raw else None
-        conf_val = float(params.get("confidence") or 0.0)
-        return PoseFrustum3DEngine(
-            project_root=local_models.settings.project_root,
-            seg_weights=seg_w,
-            pose_weights=pose_w,
-            confidence=(conf_val if conf_val > 0.0 else 0.32),
-            enable_pose_branch=bool(params.get("enable_pose_branch", True)),
-            enable_anti_flip=bool(params.get("enable_anti_flip", True)),
-            enable_ground_snap=True,
-            enable_rider_bike_coupling=True,
-            include_heading_pointer=bool(params.get("include_heading_pointer", False)),
-            sensor_height=float(params.get("sensor_height", 1.73)),
-            calib_path=calib_p,
-            min_vehicle_pts=max(0, int(params.get("min_vehicle_points") or 0)),
-        )
 
     def _predictions_to_shapes(
         self,
@@ -730,17 +594,10 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
         if self._has_explicit_worker_override() or not self._use_builtin_pose_frustum:
             return self._run_isolated_worker_frame(frame_idx, image_path, task_meta, params)
 
-        if self._is_nuscenes(task_meta, params, local_models, first_pc_path=image_path):
-            mode = str(params.get("inference_mode") or "auto")
-            nusc_bundle = None if mode == "lidar_only" else self._build_nuscenes_pipeline(params, local_models)
-            preds = self._predict_nuscenes_frame(
-                frame_idx, image_path, task_meta, params, local_models, nusc_bundle
-            )
-            return self._predictions_to_shapes(frame_idx, preds, task_meta)
-
-        engine = self._build_engine(params, local_models)
-        mode = str(params.get("inference_mode") or "auto")
-        preds = engine.predict_pointcloud(frame_idx, image_path, mode=mode)
+        nusc_bundle = self._build_nuscenes_pipeline(params, local_models)
+        preds = self._predict_nuscenes_frame(
+            frame_idx, image_path, task_meta, params, local_models, nusc_bundle
+        )
         return self._predictions_to_shapes(frame_idx, preds, task_meta)
 
     def predict_sequence(
@@ -768,145 +625,86 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
                     on_frame_complete(fidx, recs)
             return all_recs
 
-        first_path = frames[0][1] if frames else None
-        use_nuscenes = self._is_nuscenes(task_meta, params, local_models, first_pc_path=first_path)
-        mode = str(params.get("inference_mode") or "auto")
         output_mode = str(params.get("output_mode") or "tracks")
-
-        nusc_bundle: Optional[Tuple[NuScenesDetector2D, NuScenesFrustumPipeline]] = None
-        kitti_engine: Optional[PoseFrustum3DEngine] = None
-        if use_nuscenes:
-            if mode != "lidar_only":
-                nusc_bundle = self._build_nuscenes_pipeline(params, local_models)
-                nusc_bundle[1].reset()
-        else:
-            kitti_engine = self._build_engine(params, local_models)
-            kitti_engine.reset_tracking()
+        det2d, pipeline = nusc_bundle = self._build_nuscenes_pipeline(params, local_models)
+        pipeline.reset()
 
         all_shape_recs: List[IRRecord] = []
         tracks_by_id: Dict[int, List[Tuple[int, str, CuboidPrediction3D]]] = {}
         max_frame_idx = max((f for f, _ in frames), default=0)
         preds_by_frame: Dict[int, List[CuboidPrediction3D]] = {}
 
-        if use_nuscenes and mode != "lidar_only":
-            assert nusc_bundle is not None
-            det2d, pipeline = nusc_bundle
-            project_root = local_models.settings.project_root
-            global_conf = float(params.get("confidence", 0.0) or 0.0)
-            include_heading = bool(params.get("include_heading_pointer", False))
+        project_root = local_models.settings.project_root
+        global_conf = float(params.get("confidence", 0.0) or 0.0)
 
-            multimodal_records: List[Tuple[int, NuScenesFrameCalib, List[FrameCandidate3D]]] = []
-            fallback_preds: Dict[int, List[CuboidPrediction3D]] = {}
-            bev_cache: Dict[int, np.ndarray] = {}
+        frame_records: List[Tuple[int, NuScenesFrameCalib, List[FrameCandidate3D]]] = []
+        bev_cache: Dict[int, np.ndarray] = {}
 
-            for fidx, fpath in frames:
-                if should_cancel is not None and should_cancel():
-                    raise CancelledError("Pose-Frustum-3D sequence cancelled by user.")
-                points_n, _ = load_pointcloud_and_calib(fpath, profile="nuscenes")
-                if len(points_n) == 0:
-                    fallback_preds[fidx] = []
-                    if on_frame_complete is not None:
-                        on_frame_complete(fidx, [])
-                    continue
-
-                calib = self._load_nuscenes_frame_calib(project_root, fidx, fpath, task_meta)
-
-                cam_images = self._collect_nuscenes_camera_images(fpath)
-                if calib is None or not cam_images:
-                    if mode == "multimodal_only":
-                        raise ConfigurationError(
-                            f"nuScenes multimodal_only requires calibration and surround camera images for frame {fidx}."
-                        )
-                    logger.warning(
-                        "nuScenes frame %s (%s): missing calib or camera images; using LiDAR-only fallback.",
-                        fidx,
-                        fpath.name,
-                    )
-                    ensure_pose_frustum_on_path(project_root)
-                    sensor_h = calib.lidar_height if calib is not None else float(params.get("sensor_height", 1.84))
-                    min_veh_pts = max(0, int(params.get("min_vehicle_points") or 0))
-                    fallback_preds[fidx] = lidar_only_cuboids(
-                        points_n,
-                        sensor_height=sensor_h,
-                        confidence=(global_conf if global_conf > 0.0 else 0.30),
-                        include_heading=include_heading,
-                        x_range=(-50.0, 50.0),
-                        y_range=(-50.0, 50.0),
-                        eps=0.65,
-                        min_samples=6,
-                        min_cluster_pts=10,
-                        min_vehicle_pts=(min_veh_pts if min_veh_pts > 0 else 50),
-                    )
-                    if on_frame_complete is not None:
-                        on_frame_complete(fidx, [])
-                    continue
-
-                dets_by_cam = {cn: det2d.detect_image(im) for cn, im in cam_images.items()}
-                cands = pipeline.extract_frame_candidates(
-                    points_n,
-                    calib,
-                    dets_by_cam,
-                    global_confidence_floor=global_conf,
-                )
-                multimodal_records.append((fidx, calib, cands))
-                bev_cache[fidx] = bev_keypoints(points_n)
+        for fidx, fpath in frames:
+            if should_cancel is not None and should_cancel():
+                raise CancelledError("nuScenes 3D sequence cancelled by user.")
+            points_n, _ = load_pointcloud_and_calib(fpath, profile="nuscenes")
+            if len(points_n) == 0:
                 if on_frame_complete is not None:
                     on_frame_complete(fidx, [])
+                continue
 
-            if (
-                bool(params.get("estimate_ego_motion", True))
-                and len(multimodal_records) >= 2
-                and all(cal.T_lidar_to_global is None for _f, cal, _c in multimodal_records)
-            ):
-                poses, inliers = estimate_sequence_poses(
-                    [bev_cache[f] for f, _cal, _cands in multimodal_records]
-                )
-                for (_f, cal, _cands), pose in zip(multimodal_records, poses):
-                    cal.T_lidar_to_global = pose
-                mean_inl = float(np.mean(inliers[1:])) if len(inliers) > 1 else 1.0
-                total_dist = float(np.linalg.norm(poses[-1][:2, 3]))
-                logger.info(
-                    "Estimated LiDAR ego-motion across %d frames: mean_inlier=%.3f, net_dist=%.2fm",
-                    len(multimodal_records),
-                    mean_inl,
-                    total_dist,
-                )
+            calib = self._load_nuscenes_frame_calib(project_root, fidx, fpath, task_meta)
+            cam_images = self._collect_nuscenes_camera_images(fpath)
+            self._require_full_frame(fidx, fpath, calib, cam_images)
+            assert calib is not None
 
-            if pipeline.config.enable_sequence_tracking and multimodal_records:
-                refined_map = NuScenesGlobalTracker(pipeline.config).refine_sequence(multimodal_records)
-            else:
-                path_map = dict(frames)
-                refined_map = {
-                    fidx: self._predict_nuscenes_frame(
-                        fidx, path_map[fidx], task_meta, params, local_models, nusc_bundle
-                    )
-                    for fidx, _cal, _cands in multimodal_records
-                }
+            dets_by_cam = {cn: det2d.detect_image(im) for cn, im in cam_images.items()}
+            cands = pipeline.extract_frame_candidates(
+                points_n,
+                calib,
+                dets_by_cam,
+                global_confidence_floor=global_conf,
+            )
+            frame_records.append((fidx, calib, cands))
+            bev_cache[fidx] = bev_keypoints(points_n)
+            if on_frame_complete is not None:
+                on_frame_complete(fidx, [])
 
-            for fidx, _fpath in frames:
-                preds_by_frame[fidx] = fallback_preds.get(fidx, refined_map.get(fidx, []))
+        if (
+            bool(params.get("estimate_ego_motion", True))
+            and len(frame_records) >= 2
+            and all(cal.T_lidar_to_global is None for _f, cal, _c in frame_records)
+        ):
+            poses, inliers = estimate_sequence_poses(
+                [bev_cache[f] for f, _cal, _cands in frame_records]
+            )
+            for (_f, cal, _cands), pose in zip(frame_records, poses):
+                cal.T_lidar_to_global = pose
+            mean_inl = float(np.mean(inliers[1:])) if len(inliers) > 1 else 1.0
+            total_dist = float(np.linalg.norm(poses[-1][:2, 3]))
+            logger.info(
+                "Estimated LiDAR ego-motion across %d frames: mean_inlier=%.3f, net_dist=%.2fm",
+                len(frame_records),
+                mean_inl,
+                total_dist,
+            )
+
+        if pipeline.config.enable_sequence_tracking and frame_records:
+            refined_map = NuScenesGlobalTracker(pipeline.config).refine_sequence(frame_records)
         else:
-            for fidx, fpath in frames:
-                if should_cancel is not None and should_cancel():
-                    raise CancelledError("Pose-Frustum-3D sequence cancelled by user.")
-                if use_nuscenes:
-                    preds = self._predict_nuscenes_frame(
-                        fidx, fpath, task_meta, params, local_models, nusc_bundle
-                    )
-                else:
-                    assert kitti_engine is not None
-                    preds = kitti_engine.predict_pointcloud(fidx, fpath, mode=mode)
-                preds_by_frame[fidx] = preds
-                if on_frame_complete is not None:
-                    frame_recs = self._predictions_to_shapes(fidx, preds, task_meta)
-                    on_frame_complete(fidx, frame_recs)
+            path_map = dict(frames)
+            refined_map = {
+                fidx: self._predict_nuscenes_frame(
+                    fidx, path_map[fidx], task_meta, params, local_models, nusc_bundle
+                )
+                for fidx, _cal, _cands in frame_records
+            }
 
-        # Anchor-frame refinement, then (nuScenes multimodal only, where the confidences are
-        # calibrated) dropping weak tracks, then removing boxes that collide in a frame.
+        for fidx, _fpath in frames:
+            preds_by_frame[fidx] = refined_map.get(fidx, [])
+
+        # Anchor-frame refinement, then dropping weak tracks, then removing boxes that collide
+        # in a frame.
         preds_by_frame = postprocess_sequence(
             preds_by_frame,
             anchor_refine=bool(params.get("track_anchor_refine", True)),
-            filter_tracks=bool(use_nuscenes and mode != "lidar_only"),
+            filter_tracks=True,
         )
 
         for fidx, _fpath in frames:
