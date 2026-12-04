@@ -36,7 +36,9 @@ DEPLOY_BACKEND=1
 APPLY_VF=0
 APPLY_GLASS=1
 APPLY_REVIEW_TOOLS=1
+APPLY_VF_TOOLS=1
 USE_GPU=0
+USE_DEV=0
 STAGE_ONLY_DIR=""
 
 while [ "$#" -gt 0 ]; do
@@ -80,11 +82,19 @@ while [ "$#" -gt 0 ]; do
     --no-review-tools)
       APPLY_REVIEW_TOOLS=0
       ;;
+    --no-vf-tools)
+      APPLY_VF_TOOLS=0
+      ;;
     --no-vf)
       APPLY_VF=0
       ;;
     --with-vf)
       APPLY_VF=1
+      ;;
+    --dev)
+      # The sidecar runs this checkout's app/ and pose_frustum/ (mounted), so its image is not rebuilt.
+      USE_DEV=1
+      BUILD_BACKEND=0
       ;;
     -h|--help)
       cat <<'USAGE'
@@ -101,6 +111,11 @@ Options:
   --no-vf             Skip applying VF_PATCH (default)
   --no-glass          Build without the Liquid Glass theme (users can also open ?glass=off)
   --no-review-tools   Build without the review tools (best-view camera pop-up, review timing log)
+  --no-vf-tools       Build without the VinFast-style annotation tools (src/vf-tools + vf-tools.patch)
+  --dev               Run the cvat_autolabel sidecar from this checkout: mounts app/ and pose_frustum/
+                      (docker-compose.autolabel.dev.yml) and skips the backend image build.
+                      After editing Python: docker restart cvat_autolabel
+                      Typical use: ./build-and-deploy.sh --backend-only --dev
 
 Environment overrides:
   CVAT_DIR                       Path to CVAT v2.74.1 source & docker-compose.yml
@@ -259,6 +274,17 @@ if [ "$BUILD_UI" -eq 1 ]; then
     git -C "$STAGE_DIR" apply "$SCRIPT_DIR/global-map.patch"
   fi
 
+  # VinFast-style annotation tools (docs/VINFAST_TOOLS_PLAN.md): new code lives in src/vf-tools,
+  # vf-tools.patch only wires it into CVAT (menus, top bar, shortcuts, cvat-core). Applied last.
+  if [ "$APPLY_VF_TOOLS" -eq 1 ] && [ -d "$SCRIPT_DIR/src/vf-tools" ]; then
+    echo "[UI 4f/5] Applying VinFast-style annotation tools..."
+    cp -R "$SCRIPT_DIR/src/vf-tools" "$STAGE_DIR/cvat-ui/src/vf-tools"
+    if [ -f "$SCRIPT_DIR/vf-tools.patch" ]; then
+      git -C "$STAGE_DIR" apply --check "$SCRIPT_DIR/vf-tools.patch"
+      git -C "$STAGE_DIR" apply "$SCRIPT_DIR/vf-tools.patch"
+    fi
+  fi
+
   cp "$SCRIPT_DIR/Dockerfile.cvat-ui" "$STAGE_DIR/Dockerfile.cvat-ui"
 
   if [ -n "$STAGE_ONLY_DIR" ]; then
@@ -300,6 +326,10 @@ fi
 
 if [ "$USE_GPU" -eq 1 ]; then
   COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.autolabel.gpu.yml")
+fi
+
+if [ "$USE_DEV" -eq 1 ]; then
+  COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.autolabel.dev.yml")
 fi
 
 POSE_FRUSTUM_HOST_DIR="${AUTOLABEL_POSE_FRUSTUM_HOST_DIR:-}"

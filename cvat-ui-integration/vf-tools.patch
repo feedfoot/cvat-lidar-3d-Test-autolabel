@@ -1,0 +1,159 @@
+diff --git a/cvat-core/src/annotations-history.ts b/cvat-core/src/annotations-history.ts
+index 3ebfeba..6e19218 100644
+--- a/cvat-core/src/annotations-history.ts
++++ b/cvat-core/src/annotations-history.ts
+@@ -20,8 +20,13 @@ class HistoryTransaction implements ActionItem {
+     public frame: number | null = null;
+     private actions: ActionItem[] = [];
+ 
+-    constructor(action: HistoryActions) {
++    // A multi-frame transaction (an annotation tool that edits a track on many frames) is undone as one
++    // step; its frame is the frame of its first action, where the UI goes back to on undo.
++    private multiFrame: boolean;
++
++    constructor(action: HistoryActions, multiFrame = false) {
+         this.action = action;
++        this.multiFrame = multiFrame;
+     }
+ 
+     public get clientIds(): number[] {
+@@ -35,7 +40,7 @@ class HistoryTransaction implements ActionItem {
+     public add(action: ActionItem): void {
+         if (!this.actions.length) {
+             this.frame = action.frame;
+-        } else if (this.frame !== action.frame) {
++        } else if (!this.multiFrame && this.frame !== action.frame) {
+             throw new Error('All history actions in a transaction must target the same frame');
+         }
+         this.actions.push(action);
+@@ -107,9 +112,9 @@ export default class AnnotationHistory {
+         this._redo = [];
+     }
+ 
+-    public beginTransaction(action: HistoryActions): void {
++    public beginTransaction(action: HistoryActions, multiFrame = false): void {
+         if (this.transaction) throw new Error('Another history transaction is already active');
+-        this.transaction = new HistoryTransaction(action);
++        this.transaction = new HistoryTransaction(action, multiFrame);
+     }
+ 
+     public endTransaction(): void {
+diff --git a/cvat-core/src/enums.ts b/cvat-core/src/enums.ts
+index 4672073..8ea82b9 100644
+--- a/cvat-core/src/enums.ts
++++ b/cvat-core/src/enums.ts
+@@ -164,6 +164,7 @@ export enum HistoryActions {
+     REMOVED_FRAME = 'Removed frame',
+     RESTORED_FRAME = 'Restored frame',
+     COMMIT_ANNOTATIONS = 'Commit annotations',
++    APPLIED_TOOL = 'Applied tool',
+ }
+ 
+ export enum ModelKind {
+diff --git a/cvat-core/src/session-implementation.ts b/cvat-core/src/session-implementation.ts
+index f0ca9e5..fd1a6cd 100644
+--- a/cvat-core/src/session-implementation.ts
++++ b/cvat-core/src/session-implementation.ts
+@@ -637,6 +637,24 @@ export function implementJob(Job: typeof JobClass): typeof JobClass {
+         },
+     });
+ 
++    Object.defineProperty(Job.prototype.actions.transaction, 'implementation', {
++        value: async function transactionImplementation<T>(
++            this: JobClass,
++            callback: () => Promise<T>,
++        ): Promise<T> {
++            const history = getHistory(this);
++            history.beginTransaction(HistoryActions.APPLIED_TOOL, true);
++            try {
++                const result = await callback();
++                history.endTransaction();
++                return result;
++            } catch (error) {
++                await history.abortTransaction();
++                throw error;
++            }
++        },
++    });
++
+     Object.defineProperty(Job.prototype.actions.clear, 'implementation', {
+         value: function clearActionsImplementation(
+             this: JobClass,
+@@ -1446,6 +1464,24 @@ export function implementTask(Task: typeof TaskClass): typeof TaskClass {
+         },
+     });
+ 
++    Object.defineProperty(Task.prototype.actions.transaction, 'implementation', {
++        value: async function transactionImplementation<T>(
++            this: TaskClass,
++            callback: () => Promise<T>,
++        ): Promise<T> {
++            const history = getHistory(this);
++            history.beginTransaction(HistoryActions.APPLIED_TOOL, true);
++            try {
++                const result = await callback();
++                history.endTransaction();
++                return result;
++            } catch (error) {
++                await history.abortTransaction();
++                throw error;
++            }
++        },
++    });
++
+     Object.defineProperty(Task.prototype.actions.clear, 'implementation', {
+         value: function clearActionsImplementation(
+             this: TaskClass,
+diff --git a/cvat-core/src/session.ts b/cvat-core/src/session.ts
+index 198391a..33452de 100644
+--- a/cvat-core/src/session.ts
++++ b/cvat-core/src/session.ts
+@@ -393,6 +393,10 @@ function buildDuplicatedAPI(prototype): void {
+                     const result = await PluginRegistry.apiWrapper.call(this, prototype.actions.get);
+                     return result;
+                 },
++                async transaction(callback) {
++                    const result = await PluginRegistry.apiWrapper.call(this, prototype.actions.transaction, callback);
++                    return result;
++                },
+             },
+             writable: true,
+         }),
+@@ -482,6 +486,9 @@ export class Session {
+             undo: [HistoryActions, number | null][];
+             redo: [HistoryActions, number | null][];
+         }>;
++        // Runs callback (which saves object states, on any frames) as one undo step: 'Applied tool'.
++        // If callback throws, its changes are rolled back.
++        transaction: <T>(callback: () => Promise<T>) => Promise<T>;
+     };
+ 
+     public frames: {
+@@ -554,6 +561,7 @@ export class Session {
+             freeze: Object.getPrototypeOf(this).actions.freeze.bind(this),
+             clear: Object.getPrototypeOf(this).actions.clear.bind(this),
+             get: Object.getPrototypeOf(this).actions.get.bind(this),
++            transaction: Object.getPrototypeOf(this).actions.transaction.bind(this),
+         };
+ 
+         this.frames = {
+diff --git a/cvat-ui/src/index.tsx b/cvat-ui/src/index.tsx
+index c682eaf..11d1a17 100644
+--- a/cvat-ui/src/index.tsx
++++ b/cvat-ui/src/index.tsx
+@@ -29,6 +29,7 @@ import PluginsEntrypoint from 'components/plugins-entrypoint';
+ import LayoutGrid from 'components/layout-grid/layout-grid';
+ import { logError } from 'cvat-logger';
+ import createCVATStore, { getCVATStore } from 'cvat-store';
++import installDevDebug from 'vf-tools/dev-debug';
+ import createRootReducer from 'reducers/root-reducer';
+ import { enableReviewLog } from 'review-log';
+ import { activateOrganizationAsync } from 'actions/organization-actions';
+@@ -48,6 +49,7 @@ createCVATStore(createRootReducer);
+ enableReviewLog();
+ 
+ const cvatStore = getCVATStore();
++installDevDebug();
+ 
+ dayjs.extend(customParseFormat);
+ dayjs.extend(advancedFormat);

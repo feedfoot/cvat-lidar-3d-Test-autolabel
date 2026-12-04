@@ -69,12 +69,17 @@ Sau đó script build image và `docker compose up`.
 | `job.annotations.commit(created, deleted, frame)` | Cả lô là một bước Undo (`COMMIT_ANNOTATIONS`) | Xoá rồi tạo lại nên track đổi ID |
 | Transaction của history (`beginTransaction` / `endTransaction` trong `annotations-history.ts`) | Giữ ID **và** một bước Undo | Chỉ dùng nội bộ trong cvat-core, cần patch nhỏ để mở ra ngoài |
 
-**Đề xuất:** dùng cách thứ ba.
+**Chọn cách thứ ba** (spike ở giai đoạn 0 đã chạy được, xem mục 6).
 
-- Thêm patch `cvat-core` mở hàm `job.annotations.transaction(name, fn)`. Hàm này gọi `beginTransaction`, chạy các
-  `save()`, rồi gọi `endTransaction`; nếu lỗi thì gọi `abortTransaction`.
-- Giai đoạn 0 làm một spike để chắc chắn cách này chạy với track cuboid 3D. Nếu không được thì dùng
-  `ObjectState.save()` từng frame.
+- `vf-tools.patch` mở hàm `job.actions.transaction(fn)` trong `cvat-core`. Hàm này gọi `beginTransaction`, chạy `fn`
+  (các `ObjectState.save()`), rồi gọi `endTransaction`; nếu `fn` ném lỗi thì gọi `abortTransaction` để trả lại như cũ.
+  Bước Undo có tên `Applied tool`.
+- Transaction gốc của cvat-core bắt mọi thao tác phải cùng một frame. Patch thêm tuỳ chọn `multiFrame` cho
+  `HistoryTransaction`; frame của bước Undo là frame đầu tiên được sửa, và Ctrl+Z đưa người dùng về frame đó.
+- Mỗi `save()` trên track tạo keyframe, nên các frame sau đó đổi giá trị nội suy. Tool phải tính xong mọi giá trị
+  đích từ trạng thái ban đầu rồi mới ghi, không đọc lại frame sau khi đã ghi frame trước.
+- Ghi xong thì gọi `fetchAnnotationsAsync()` của cvat-ui để redux cập nhật danh sách object và lịch sử Undo; nếu
+  không, nút Undo và Ctrl+Z chưa thấy bước mới cho tới lần đổi frame sau.
 
 Riêng việc gộp track cho CheckID thì dùng `job.annotations.merge(states)` có sẵn. CVAT 3D đã có Merge control, và
 gộp xong là một bước Undo (`MERGED_OBJECTS`).
@@ -103,8 +108,8 @@ tests/test_tools_*.py
 scripts/eval_tools.py           # đo trên nuScenes-mini, GT bị làm nhiễu
 ```
 
-`vf-tools.patch` áp **sau** `global-map.patch`. Thêm cờ `--no-vf-tools` vào `build-and-deploy.sh`, giống
-`--no-review-tools`.
+`vf-tools.patch` áp **sau** `global-map.patch` (bước `[UI 4f/5]` của `build-and-deploy.sh`). Cờ `--no-vf-tools` bỏ
+qua bước này, giống `--no-review-tools`.
 
 ## 3. Các giai đoạn
 
@@ -133,52 +138,62 @@ giai đoạn 3; giai đoạn 6 dùng `snap.py` và `ground.py`; giai đoạn 7 d
 
 ---
 
-### Giai đoạn 0. Chuẩn bị
+### Giai đoạn 0. Chuẩn bị — xong ngày 2026-12-04
 
-**Commit hiện trạng.** Commit trước khi làm, mỗi phần một commit:
+**Commit hiện trạng.** Đã commit, mỗi phần một commit: `3d04551` Global map, `2915b78` bỏ KITTI / LiDAR-only,
+`b68b144` tài liệu.
 
-1. `global-map.patch` + phần sửa `build-and-deploy.sh`.
-2. Phần bỏ KITTI / LiDAR-only.
-3. Các file tài liệu.
-
-Mục đích là để diff của từng giai đoạn sau sạch.
-
-**Vòng lặp phát triển giao diện** (không phải build image mỗi lần sửa):
+**Vòng lặp phát triển giao diện** (không phải build image mỗi lần sửa). Script `cvat-ui-integration/dev-ui.sh`:
 
 ```bash
-./cvat-ui-integration/build-and-deploy.sh --stage-only ~/cvat-ui-dev
-cd ~/cvat-ui-dev && git add -A && git commit -qm "existing patches" && yarn install
-yarn workspace cvat-ui run webpack serve --env API_URL=http://localhost:8080 --config ./webpack.config.js --mode=development
+cd cvat-ui-integration
+./dev-ui.sh stage      # dựng ~/cvat-ui-dev: CVAT + mọi patch, cài package (khoảng 30 giây khi cache đã có)
+./dev-ui.sh serve      # webpack dev server ở http://localhost:3000, tự reload khi sửa
+./dev-ui.sh export     # đưa thay đổi về repo: src/vf-tools/ và vf-tools.patch
+./dev-ui.sh check      # dựng thử vào thư mục tạm để chắc mọi patch còn áp được
 ```
 
-- Mở `http://localhost:3000`.
-- Proxy của webpack chuyển mọi đường dẫn chứa `/api/` sang `localhost:8080`, kể cả `/autolabel/api/...`, nên sidecar
-  vẫn gọi được. Cần thử lại việc đăng nhập qua cổng 3000 (cookie, CSRF).
-- Viết script `cvat-ui-integration/export-dev.sh` để đưa thay đổi về repo:
-  - Chép `~/cvat-ui-dev/cvat-ui/src/vf-tools` về `cvat-ui-integration/src/vf-tools`.
-  - Xuất `git diff HEAD` của các file CVAT gốc thành `vf-tools.patch`.
+- Trong `~/cvat-ui-dev`, tag `vf-base` là CVAT + các patch cũ (chưa có vf-tools). Sửa file CVAT và
+  `cvat-ui/src/vf-tools/` ở đó; `export` lấy `git diff vf-base` (trừ `vf-tools/`) làm `vf-tools.patch`, kể cả file
+  mới. `stage` từ chối chạy nếu còn thay đổi chưa export (`stage --force` để bỏ qua).
+- Đăng nhập: cookie của `localhost` dùng chung giữa các cổng, nên đã đăng nhập ở `:8080` thì `:3000` cũng vào được.
+- CSRF: Django từ chối lệnh ghi có `Origin: http://localhost:3000`. Khi `stage`, script sửa proxy của webpack để gửi
+  `Origin` của API. Sửa này nằm trong `vf-base`, không vào patch, không vào image.
+- Proxy chuyển mọi đường dẫn chứa `/api/` sang `localhost:8080`, kể cả `/autolabel/api/...`, nên gọi được sidecar.
+- Chỉ ở bản dev: `src/vf-tools/dev-debug.ts` gắn `window.vfDebug` (`store`, `job()`) để thử cvat-core từ console.
+  Bản production không có.
 
 **Vòng lặp phát triển sidecar.**
 
-- Thêm `cvat-ui-integration/docker-compose.autolabel.dev.yml`, mount `app/` và `pose_frustum/` vào `/app`.
-- Sửa Python xong thì chạy `docker restart cvat_autolabel`, không cần build lại image.
-- Thêm cờ `--dev` vào `build-and-deploy.sh` để nạp file compose này.
+```bash
+./cvat-ui-integration/build-and-deploy.sh --backend-only --dev   # một lần: nạp docker-compose.autolabel.dev.yml
+docker restart cvat_autolabel                                    # sau mỗi lần sửa app/ hoặc pose_frustum/
+```
 
-**Spike Undo.** Làm patch nhỏ cho `cvat-core` như mục 2, thử sửa 30 frame của một track cuboid:
+- `docker-compose.autolabel.dev.yml` mount `app/` và `pose_frustum/` (chỉ đọc) vào `/app`. Sửa `requirements.txt` thì
+  vẫn phải build image.
+- Trong vài giây sau `docker restart`, Traefik trả trang HTML của CVAT cho `/autolabel/...` thay vì lỗi. Đợi sidecar sẵn
+  sàng bằng `docker exec cvat_autolabel curl -s --retry 10 --retry-connrefused http://127.0.0.1:8766/api/capabilities`.
 
-- Một lần Ctrl+Z hoàn tác hết.
-- ID không đổi.
-- Save lên server đúng.
+**Spike Undo.** Đã chạy được: một bước Undo cho 31 frame, ID không đổi, Save đúng. Chi tiết ở mục 6.
 
-Ghi kết quả vào cuối tài liệu này.
+**Dữ liệu thử.** Hai task mới, mỗi task 41 frame nuScenes-mini đủ 6 camera, GT nằm trong `datasets/nuscenes_cvat`:
 
-**Dữ liệu thử.**
+| Task / job | Scene | Vì sao chọn |
+| --- | --- | --- |
+| 68 / 61 | `scene-0655` | Bãi đỗ xe, nhiều xe đỗ thành hàng: thử Snap, Sync size, CheckID |
+| 69 / 62 | `scene-0553` | Dốc nhất trong nuScenes-mini (mặt đất nghiêng trung bình 3,1°, tối đa 3,6°): thử Fit ground, pitch/roll |
 
-- Chọn 2 scene nuScenes-mini đã có task trong CVAT local (các run `task_56`, `task_58`... trong `workspaces/`).
-- Một scene có xe đỗ thành hàng, một scene có đường dốc hoặc vỉa hè.
-- Giữ GT trong `datasets/nuscenes_cvat` để đo.
+- Task 68 có kết quả auto label (chế độ track, run `run_b0f6a768e5`) làm điểm xuất phát cho các tool: 277 track
+  (183 car, 47 traffic_cone, 12 truck, 12 pedestrian...). Task 69 để trống cho việc thử ghi.
+- Track bị đứt nhiều: 196 track chỉ dài 1–4 frame, 61 track 5–14 frame, 20 track 15–29 frame, không track nào từ 30
+  frame. Track car dài nhất có 25 frame. Run này dùng code trong working tree (sidecar chạy `--dev`), gồm cả tracker
+  static-first chưa commit. Đây là đầu vào cho việc sửa tracking và cho CheckID ở giai đoạn 7.
+- Auto label trên CPU: 573 giây cho 41 frame, khoảng 14 giây một frame.
+- Task 56 (`scene-0061`, 10 frame) là dữ liệu cũ, không sửa.
 
-**Xong khi:** UI dev chạy ở cổng 3000 và thấy được sidecar; sửa Python có hiệu lực sau khi restart; spike Undo có kết luận.
+**Xong khi:** UI dev chạy ở cổng 3000 và thấy được sidecar; sửa Python có hiệu lực sau khi restart; spike Undo có kết
+luận. Cả ba đã đạt.
 
 ### Giai đoạn 1. Nền chung
 
@@ -430,7 +445,7 @@ Pitch / roll / Note. Thời gian chạy:
 | Rủi ro | Cách giảm |
 | --- | --- |
 | Patch xung đột với 6 patch hiện có | Code mới để trong file riêng (`vf-tools/`); patch chỉ nối dây; kiểm tra bằng `--stage-only` |
-| Track đổi ID khi ghi cả lô | Spike Undo ở giai đoạn 0; ưu tiên transaction để giữ ID |
+| Track đổi ID khi ghi cả lô | Đã loại bỏ: transaction nhiều frame giữ ID (mục 6) |
 | Trình duyệt chậm khi tải nhiều PCD | Một cache `pcd.ts` cho Global map và Multi-frame; giảm mẫu điểm theo voxel |
 | Sidecar dùng tài khoản dịch vụ để tải frame | Chấp nhận ở local; khi nhiều người dùng thì chuyển token của người dùng sang sidecar |
 | Chưa có số liệu guideline của VinFast | `size_limits.json` sửa được, không cần build lại |
@@ -438,4 +453,37 @@ Pitch / roll / Note. Thời gian chạy:
 
 ## 6. Kết quả spike và số đo
 
-(Điền khi làm: kết luận spike Undo ở giai đoạn 0; bảng số đo của các giai đoạn 3, 4, 6, 7.)
+### Spike Undo (giai đoạn 0, 2026-12-04)
+
+**Kết luận: dùng được.** Ghi cả lô bằng `job.actions.transaction(fn)` giữ ID của track và chỉ tạo một bước Undo.
+
+Cách thử: UI dev ở cổng 3000, job 62 (task 69, trống). Tạo một track `car` có keyframe ở frame 0 và 40 rồi Save
+(server ID 2483). Trong một transaction, sửa `z` của track trên 31 frame (5 đến 35), mỗi frame một `ObjectState.save()`.
+
+| Kiểm tra | Kết quả |
+| --- | --- |
+| Lịch sử Undo sau khi ghi | Đúng một bước `['Applied tool', 5]` |
+| ID của track | Không đổi: client ID 1, server ID 2483 trước và sau khi sửa, sau Undo |
+| Undo bằng API | Cả 31 frame về giá trị cũ; bước chuyển sang Redo |
+| Redo | Cả 31 frame có lại giá trị mới |
+| Save sau khi sửa | Server có track 2483 với keyframe 0, 5–35, 40 |
+| Ctrl+Z trong UI | Hoàn tác cả 31 frame một lần, UI nhảy về frame 5 |
+| Ctrl+S sau khi Undo | Server còn track 2483 với keyframe 0 và 40 |
+| `fn` ném lỗi giữa chừng | Mọi frame đã sửa được trả lại, không thêm bước Undo, không có thay đổi chưa lưu |
+| Thời gian ghi 31 frame | 3 ms trong cvat-core (chưa tính vẽ lại) |
+| Dữ liệu thật: track car 2582 của task 68 (auto label, 25 frame, 13–37) | Một bước `['Applied tool', 13]`; cả 25 frame đúng giá trị đích; ID giữ nguyên; Undo trả đúng từng frame. Không Save |
+
+Điều rút ra cho các tool sau:
+
+- Phải sửa `HistoryTransaction` của cvat-core để cho phép nhiều frame (tuỳ chọn `multiFrame`); bản gốc báo lỗi
+  "All history actions in a transaction must target the same frame".
+- Mỗi `save()` tạo keyframe nên đổi giá trị nội suy của các frame sau. Tính mọi giá trị đích trước khi ghi.
+- Sau khi ghi phải gọi `fetchAnnotationsAsync()` để nút Undo và Ctrl+Z trong UI thấy bước mới.
+- Patch nằm ở `cvat-ui-integration/vf-tools.patch` (cvat-core: `enums.ts`, `annotations-history.ts`, `session.ts`,
+  `session-implementation.ts`; cvat-ui: `index.tsx` nạp `dev-debug`).
+
+Sau khi thử đã xoá track và Save, task 69 trống lại.
+
+### Số đo các giai đoạn sau
+
+(Điền khi làm: bảng số đo của các giai đoạn 3, 4, 6, 7.)
