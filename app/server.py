@@ -25,11 +25,13 @@ from app.core.exceptions import (
 from app.cvat.client import CVATClient
 from app.cvat.task_service import TaskMetadata, TaskService
 from app.modules.base_adapter import ModuleAdapter
+from app.modules.lidar_3d.tools.pointcloud_cache import PointCloudCache
 from app.modules.registry import CapabilityRegistry
 from app.pipeline.job_runner import JobRunner
 from app.pipeline.qc_service import run_job_qc
 from app.pipeline.review_log import ReviewLogStore, summarize
 from app.pipeline.run_store import RunStore
+from app.tools_api import create_tools_router
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +134,8 @@ class PlatformContainer:
             )
 
         self.make_cvat_client = make_cvat_client
+        # Frames read by the annotation tools (/api/tools), shared by every request.
+        self.point_clouds = PointCloudCache(make_cvat_client)
         self.job_runner = JobRunner(
             run_store=self.run_store,
             registry=self.registry,
@@ -142,6 +146,8 @@ class PlatformContainer:
     def refresh_settings(self, new_settings: AppSettings) -> None:
         self.settings = new_settings
         self.local_models.settings = new_settings
+        # The CVAT host or account may have changed: cached frames may belong to another server.
+        self.point_clouds.clear()
 
 
 def create_app(container: Optional[PlatformContainer] = None) -> FastAPI:
@@ -167,6 +173,8 @@ def create_app(container: Optional[PlatformContainer] = None) -> FastAPI:
 
     if UI_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
+
+    app.include_router(create_tools_router(ctx))
 
     @app.exception_handler(AutoLabelError)
     async def handle_autolabel_error(_, exc: AutoLabelError) -> JSONResponse:

@@ -93,16 +93,23 @@ cvat-ui-integration/
     cuboid.ts                   # ObjectState.points <-> box (x, y, z, l, w, h, yaw, pitch, roll); đổi H giữ đáy
     apply.ts                    # ghi kết quả trong một transaction
     pcd.ts                      # tải PCD của frame + pose từ header, cache LRU (tách ra từ map-builder.ts)
+    tools.ts                    # danh mục tool của menu Auto ▸ (id, nhóm, phạm vi, chạy ở sidecar hay trình duyệt)
+    menu.tsx                    # các mục thêm vào menu ⋮ của box
+    host.tsx, run.ts            # gắn trong workspace 3D: chạy tool, mở bảng xem trước, phím tắt
+    preview-dialog.tsx          # bảng xem trước dùng chung (giống hộp thoại Snap sequence)
+    dev-debug.ts                # chỉ bản dev: window.vfDebug
     limits.ts, timeline/        # giai đoạn 2
     anchors/                    # giai đoạn 3
-    preview-dialog.tsx          # bảng xem trước dùng chung (giống hộp thoại Snap sequence)
     multi-frame/                # giai đoạn 5
     check-id/                   # giai đoạn 7
   vf-tools.patch                # chỉ nối dây: menu object, nút top bar, phím tắt, transaction trong cvat-core
 app/modules/lidar_3d/tools/
   boxes.py                      # điểm CVAT <-> box9; mở rộng cvat_cuboid_to_box7 thêm pitch/roll
   pointcloud_cache.py           # LRU theo (job_id, frame), dùng client.download_job_frame + pose header
-  limits.py, ground.py, snap.py, track.py, check_id.py
+  base.py                       # ToolBox / ToolInput / ToolResult, danh sách tool (registered_tools)
+  limits.py                     # bảng kích thước dùng chung cho QC, timeline và tool
+  raise_test.py                 # tool thử của giai đoạn 1
+  ground.py, snap.py, track.py, check_id.py
 app/tools_api.py                # router /api/tools/*, gắn vào app/server.py
 tests/test_tools_*.py
 scripts/eval_tools.py           # đo trên nuScenes-mini, GT bị làm nhiễu
@@ -195,36 +202,54 @@ docker restart cvat_autolabel                                    # sau mỗi l�
 **Xong khi:** UI dev chạy ở cổng 3000 và thấy được sidecar; sửa Python có hiệu lực sau khi restart; spike Undo có kết
 luận. Cả ba đã đạt.
 
-### Giai đoạn 1. Nền chung
+### Giai đoạn 1. Nền chung — xong ngày 2026-12-04
 
-**Giao diện (`vf-tools`):**
+**Giao diện (`cvat-ui-integration/src/vf-tools`, nối dây trong `vf-tools.patch`):**
 
 - `api.ts`, `cuboid.ts`, `apply.ts`, `pcd.ts` như mục 2.
-  - `pcd.ts` lấy phần tải PCD và đọc pose từ `map-builder.ts`, để Global map và Multi-frame dùng chung cache.
-- Thêm vào menu ⋮ của object (`objects-side-bar/object-item-menu.tsx`):
-  - **Open in Multi-frame mode**
-  - **Set as ground anchor (Alt+B)**
-  - **Sync size to all**
-  - **Auto ▸**, chia ba nhóm: This frame / Track / Ground anchors.
-- Kiểm tra menu chuột phải trên canvas 3D có dùng lại menu này không; nếu không thì gắn thêm.
-- Phím tắt Alt+B và Alt+F đăng ký qua `registerComponentShortcuts`.
-  - Đã kiểm tra: CVAT v2.74.1 chỉ dùng alt+m/j/u/o/l/k/i/del, nên hai phím này còn trống.
-- `preview-dialog.tsx`: bảng xem trước có ô chọn từng dòng và nút **Apply N frame(s)**, dùng chung cho mọi tool.
+  - `pcd.ts` lấy phần tải PCD và đọc pose từ `map-builder.ts`. Global map giờ đọc frame qua `pcd.ts` (cache LRU
+    120 frame), nên Multi-frame và các tool sau dùng chung, mỗi frame chỉ tải một lần.
+- Menu ⋮ của box cuboid 3D (`object-item-menu.tsx`) có thêm **Open in Multi-frame mode**, **Set as ground anchor
+  (Alt+B)**, **Sync size to all** và **Auto ▸** với bốn nhóm: This frame / Track / Ground anchors / Developer.
+  - Nhóm Developer chỉ có ở bản dev, chứa tool thử **Raise box 10 cm (test)**.
+  - Menu chuột phải trên canvas 3D hiện lại chính object item này, nên có cùng các mục, không cần gắn thêm.
+  - Mục của tool chạy ở sidecar chỉ bật khi `GET /api/tools` có tool đó; tool chạy trong trình duyệt bật khi có
+    trong `BROWSER_TOOLS`. Các mục chưa làm thì mờ, rê chuột thấy "Not available yet".
+- Phím tắt Alt+B và Alt+F đã đăng ký (scope `3D_ANNOTATION_WORKSPACE`), hiện trong bảng phím tắt của CVAT. Hiện tại
+  bấm thì báo "Ground anchors are not available yet"; giai đoạn 3 gắn việc thật.
+- `preview-dialog.tsx`: dòng tóm tắt, bảng có ô chọn từng dòng, nút **Apply N frame(s)** (hoặc **Apply N box(es)**
+  khi có nhiều object). Cột Points in box / Quality / Note chỉ hiện khi tool có trả về trường đó.
+- `host.tsx` gắn một lần trong workspace 3D: tải danh sách tool, chạy tool, mở bảng xem trước, Apply bằng
+  `applyProposals` (một bước Undo), rồi gọi `fetchAnnotationsAsync()`.
+- Phạm vi của tool (`tools.ts`): `box` (box đang chọn ở frame này), `frame` (mọi box của frame), `track` (object
+  đang chọn ở mọi frame nó hiện, kể cả frame nội suy).
 
 **Sidecar:**
 
-- `tools/boxes.py`: chuyển giữa điểm cuboid CVAT `[x, y, z, rx, ry, rz, sx, sy, sz, …]` và box9.
-- `tools/pointcloud_cache.py`: LRU theo `(job_id, frame)`, khoảng 200 frame; đọc pose từ header, thiếu pose thì báo lỗi.
-- `tools/limits.py`, `GET /api/tools/size-limits`.
-- `app/tools_api.py`: router chung.
-  - Request: `job_id`, `frame` hoặc `frames`, `boxes: [{client_id, label, frame, points}]`, `options`.
-  - Response: `proposals: [{client_id, frame, points}]`, `report: [...]`, `summary`.
+- `tools/boxes.py`: điểm cuboid CVAT `[x, y, z, rx, ry, rz, sx, sy, sz, …]` ↔ box9, góc theo thứ tự three.js
+  `'XYZ'` (R = Rx·Ry·Rz, giống canvas 3D). Có `points_in_box`, `to_box_frame`, `bottom_centre`.
+- `tools/pointcloud_cache.py`: LRU theo `(job_id, frame)`, 200 frame, tải song song 4 luồng (mỗi luồng một client
+  CVAT). Frame thiếu `NUSCENES_POSE` thì báo lỗi rõ frame nào. Đổi cài đặt CVAT thì xoá cache.
+- `tools/limits.py`, `GET /api/tools/size-limits?labels=...`: bảng `[min, max]` của l, w, h và `slack`.
+  - `qc_rules.size_range` và `check_size` giờ đọc bảng này, nên Auto QC, timeline (giai đoạn 2) và tool dùng một
+    nguồn. Không có file ghi đè thì số liệu giữ nguyên như trước.
+  - File ghi đè `app/config/size_limits.json` (hoặc đường dẫn trong `AUTOLABEL_SIZE_LIMITS`) được đọc lại khi đổi;
+    file hỏng thì bỏ qua, giữ bảng mặc định và ghi lý do vào `source`.
+- `app/tools_api.py`: `GET /api/tools` (danh sách tool + thống kê cache) và `POST /api/tools/{id}`.
+  - Request: `job_id`, `frame`, `frames`, `boxes: [{client_id, label, frame, points, server_id}]`, `options`.
+  - Response: `proposals: [{client_id, frame, points}]`, `report: [...]`, `summary`, `elapsed_ms`.
+  - Lỗi dữ liệu (thiếu pose, tham số sai) trả 400 kèm lý do; tool không có trả 404; box sai dạng trả 422.
+- Tool mới chỉ cần một module trong `tools/` có `SPEC = ToolSpec(...)` và thêm vào `registered_tools()`.
+- Test: `tests/test_tools_base.py` (16 test: box, cache, bảng kích thước, API qua CVAT giả).
 
-**Xong khi:**
+**Đã kiểm tra trên job 61 (task 68), UI dev cổng 3000:**
 
-- Menu Auto ▸ hiện đủ mục; các tool chưa làm thì mục bị mờ, giống video.
-- Một tool thử “nâng box 10 cm” chạy hết đường đi: UI → sidecar → xem trước → Apply → một Ctrl+Z.
-- `build-and-deploy.sh --stage-only` áp đủ 7 patch không lỗi.
+- Menu ⋮ của track #99 hiện đủ mục, các tool chưa làm bị mờ.
+- Raise box 10 cm chạy trên cả track (25 frame): xem trước đúng. Bỏ chọn frame 14 và 15 rồi Apply 23 frame: 23 frame
+  nâng đúng 0,10 m, hai frame bỏ chọn giữ nguyên. Có một bước `Applied tool` trong cả cvat-core lẫn redux, ID
+  server giữ nguyên. Một lần Ctrl+Z trả lại cả 23 frame và nhảy về frame 13. Không Save.
+- Global map vẫn dựng được 41 frame qua `pcd.ts`.
+- `dev-ui.sh check`: áp đủ 7 patch không lỗi. `tsc --noEmit` của cvat-ui không có lỗi.
 
 ### Giai đoạn 2. Timeline tô màu theo giới hạn kích thước
 
@@ -483,6 +508,19 @@ Cách thử: UI dev ở cổng 3000, job 62 (task 69, trống). Tạo một trac
   `session-implementation.ts`; cvat-ui: `index.tsx` nạp `dev-debug`).
 
 Sau khi thử đã xoá track và Save, task 69 trống lại.
+
+### Nền chung (giai đoạn 1, 2026-12-04)
+
+| Việc | Thời gian |
+| --- | --- |
+| Tool trên 5 frame chưa có trong cache (sidecar tải từ CVAT, 4 luồng) | 1,8 giây |
+| Cùng request khi đã có cache | 39 ms (cả đường đi trình duyệt → proxy → sidecar) |
+| Raise box trên 25 frame, 20 frame chưa có trong cache | 4,0 giây |
+| Apply 23 frame trong trình duyệt | dưới 1 giây |
+
+Một frame nuScenes chiếm khoảng 0,4 MB trong cache (35 nghìn điểm). Đếm điểm trong box khớp toạ độ: hai xe gần trên
+frame 13 có 172 và 72 điểm. Track 2582 (#99) ở frame 13–17 cách xe 33–49 m nên chỉ có 0–5 điểm mỗi frame; tới
+gần thì nhiều dần (frame 22: 94 điểm; cả track: 3413 điểm trên 25 frame).
 
 ### Số đo các giai đoạn sau
 
