@@ -1,7 +1,49 @@
 # GĐ0: mốc so sánh
 
 Tài liệu này ghi mốc của GĐ0: kết quả 3D của tác giả AutoExpert và engine cũ, chấm trên `val4` và `val`.
-Bảng mốc 3 hàng (GĐ0-15) sẽ được thêm sau khi có đủ cache det2d cho `val`.
+Bảng mốc (GĐ0-15) ở mục đầu tiên.
+
+## Bảng mốc (GĐ0-15)
+
+Chạy ngày 06/12/2026 bằng `scripts/nuscenes_tune_eval.py --stage eval --author-dir D:/autoexpert` (engine chạy
+từng cảnh một). Log: `D:/autoexpert/g0-baseline.log`, số chi tiết trong `D:/autoexpert/eval/`.
+
+- mAP: tác giả không lọc điểm; engine dùng ngưỡng mặc định của adapter (0).
+- Hộp dùng được ngay ("ready"): tác giả lọc điểm ≥ 0,26. Không kiểm ID vì file của tác giả không có track ID,
+  nên engine cũng được chấm không kiểm ID để so cho công bằng.
+- Lật 180°: "VRU" là người đi bộ và xe hai bánh; "xe đỗ" là xe đứng yên đã khớp với GT.
+- "18 class (bài báo)" là min precision/recall = 0,1, xem mục kiểm chéo.
+
+### `val` (150 cảnh, 6.019 mẫu, 123.157 hộp GT ở 10 class)
+
+| Hàng | mAP | mAOE | mASE | Lật VRU | Lật xe đỗ | Ready | Cần sửa | Thiếu | Hộp thừa/mẫu |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Engine cũ, 10 class | 0,195 | 1,074 | 0,430 | 16,7% | 27,9% | 6,2% | 41,8% | 52,0% | 4,8 |
+| Tác giả, 18 class (LT3D) | 0,249 | 1,173 | 0,554 | 18,5% | 15,9% | 4,6% | 50,0% | 45,3% | 13,3 |
+| Tác giả, 18 class (bài báo) | 0,191 | | | | | | | | |
+| Tác giả gộp về 10 class | 0,269 | 1,052 | 0,488 | 18,4% | 15,9% | 4,7% | 50,8% | 44,5% | 10,2 |
+
+Engine có kiểm ID: ready 6,1%, 2.155 hộp hỏng vì ID.
+
+### `val4` (4 cảnh, 162 mẫu, 4.849 hộp GT ở 10 class)
+
+| Hàng | mAP | mAOE | mASE | Lật VRU | Lật xe đỗ | Ready | Cần sửa | Thiếu | Hộp thừa/mẫu |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Engine cũ, 10 class | 0,289 | 1,269 | 0,416 | 18,0% | 48,3% | 6,2% | 52,1% | 41,7% | 5,1 |
+| Tác giả, 18 class (LT3D) | 0,356 | 1,221 | 0,534 | 9,4% | 21,4% | 5,7% | 54,9% | 39,3% | 15,1 |
+| Tác giả, 18 class (bài báo) | 0,303 | | | | | | | | |
+| Tác giả gộp về 10 class | 0,344 | 1,299 | 0,512 | 9,1% | 21,4% | 5,8% | 56,1% | 38,0% | 11,2 |
+
+Kết luận:
+
+- So cùng 10 class trên `val`, tác giả hơn engine cũ 7,4 điểm mAP (0,269 so với 0,195), và lật hướng ở xe đỗ
+  ít hơn hẳn (15,9% so với 27,9%).
+- Lật hướng ở VRU thì không hơn: trên `val`, tác giả 18,4%, engine 16,7%. Kết quả 9% trên `val4` chỉ đúng với
+  4 cảnh đó, không đại diện cho cả `val`.
+- Tỉ lệ hộp dùng được ngay đều thấp: tác giả 4,7%, engine 6,2%. Tác giả thiếu ít hộp hơn (44,5% so với 52,0%)
+  nhưng nhiều hộp phải sửa hơn và gấp đôi hộp thừa. Lỗi kích thước là nhiều nhất ở cả hai bên, vì file này là
+  bản MHT, mỗi class chỉ có một kích thước. Đây chính là phần v-MHT (GĐ1) nhắm tới.
+- Kiểm tra cách chạy từng cảnh: `mini_val` (mAP 0,4396) và `val4` (0,2887) ra đúng số của lần chạy cũ.
 
 ## Kết quả 3D của tác giả
 
@@ -69,5 +111,5 @@ Ghi chú:
 - F1 gần như không đổi trong khoảng 0,26–0,28. Ngưỡng 0,26 cao nhất cho cả 18 lẫn 10 class.
 - mAP giảm khi ngưỡng tăng vì mất recall. Khi so mAP với bài báo, dùng ngưỡng thấp nhất (0,06); ngưỡng 0,26
   dùng cho thước đo "hộp dùng được ngay", vốn chỉ tính hộp thực sự được đưa cho người gán nhãn.
-- Sơ bộ trên `val4`, cùng cấu hình 10 class: tác giả mAP 0,344 ở ngưỡng 0,06; engine cũ mAP 0,289
-  (cache det2d cũ).
+- Sơ bộ trên `val4`, cùng cấu hình 10 class: tác giả mAP 0,344 ở ngưỡng 0,06; engine cũ mAP 0,289.
+  Số đầy đủ ở bảng mốc phía trên.
