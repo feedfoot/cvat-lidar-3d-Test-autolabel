@@ -15,6 +15,32 @@ Bảng mốc 3 hàng (GĐ0-15) sẽ được thêm sau khi có đủ cache det2d
 - Đổi sang LIDAR_TOP bằng `app/modules/lidar_3d/autoexpert_results.py` (`author_preds`). Hàm này dùng chung
   `global_box_to_lidar` với `load_gt`, nên GT và kết quả tác giả đi qua cùng một phép đổi.
 
+## Kiểm chéo với bài báo (GĐ0-16)
+
+Chấm toàn bộ file của tác giả (không lọc điểm) trên đủ 150 cảnh val, 18 class, nội suy như devkit. Chạy
+ngày 05/12/2026.
+
+| Cấu hình chấm | mAP | mATE | mASE | mAOE |
+| --- | --- | --- | --- | --- |
+| `detection_lt3d.json` (min precision/recall = 0) | 0,249 | 0,629 | 0,554 | 1,173 |
+| min precision/recall = 0,1 (như config nuScenes chuẩn) | **0,191** | 0,629 | 0,554 | 1,173 |
+| Bài báo, MHT | 0,192 | | | 1,130 |
+| Bài báo, v-MHT | 0,219 | | ≈ 0,535 | 0,994 |
+
+Kết luận:
+
+- Với min precision/recall = 0,1, mAP ra 19,1, khớp số MHT của bài báo (19,2). Như vậy bài báo chấm với ngưỡng
+  0,1; cấu hình 0/0 lấy từ `detection_lt3d.json` cho mAP cao hơn khoảng 6 điểm.
+- File này là bản MHT, không phải v-MHT: mỗi class chỉ có đúng một bộ kích thước (kích thước trung bình của
+  class, không chỉnh theo từng vật như v-MHT). mAOE 1,173 cũng gần số MHT (1,130) hơn số v-MHT (0,994).
+- Hệ quả: khi báo mAP 18 class để so với bài báo, dùng min precision/recall = 0,1. Bảng mốc GĐ0-15 sẽ ghi cả
+  hai cấu hình.
+
+AP từng class (cấu hình `detection_lt3d.json`): car 0,438; truck 0,236; trailer 0,020; bus 0,314;
+construction_vehicle 0,159; bicycle 0,279; motorcycle 0,510; emergency_vehicle 0,129; adult 0,632;
+child 0,053; police_officer 0,036; construction_worker 0,312; stroller 0,445; personal_mobility 0,129;
+pushable_pullable 0,053; debris 0,001; traffic_cone 0,573; barrier 0,167. Mọi class đều có GT trên val.
+
 ## Ngưỡng điểm: 0,26
 
 Phần lớn hộp có điểm thấp và trùng nhau, nên trước khi chấm cần bỏ hộp dưới một ngưỡng điểm. Ngưỡng được chọn
