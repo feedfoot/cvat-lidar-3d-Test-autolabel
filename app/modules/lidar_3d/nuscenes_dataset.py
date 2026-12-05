@@ -100,6 +100,17 @@ def resolve_nuscenes_dataroot(dataroot: Path | str, version: str = "v1.0-mini") 
     raise FileNotFoundError(f"Could not find nuScenes metadata folder {version!r} under {root}.")
 
 
+def global_box_to_lidar(
+    T_global_to_lidar: np.ndarray, translation: List[float], rotation: List[float], size: List[float]
+) -> List[float]:
+    """nuScenes global box (centre, quaternion wxyz, size [w, l, h]) -> LIDAR_TOP ``[cx, cy, cz, l, w, h, yaw]``."""
+    center_l = (T_global_to_lidar @ np.array([*translation[:3], 1.0], dtype=np.float64))[:3]
+    x_axis_l = T_global_to_lidar[:3, :3] @ quat_to_rot(rotation) @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    yaw_l = wrap_angle(math.atan2(float(x_axis_l[1]), float(x_axis_l[0])))
+    w_n, l_n, h_n = [float(v) for v in size[:3]]
+    return [round(float(v), 4) for v in (*center_l, l_n, w_n, h_n, yaw_l)]
+
+
 def _load_table(meta_dir: Path, name: str) -> List[Dict[str, Any]]:
     path = meta_dir / f"{name}.json"
     if not path.is_file():
@@ -347,6 +358,10 @@ class NuScenesMini:
         dy = float(last["translation"][1]) - float(first["translation"][1])
         return [round(dx / dt, 4), round(dy / dt, 4)]
 
+    def global_to_lidar(self, sample_token: str) -> np.ndarray:
+        """4x4 transform from the global frame to this sample's LIDAR_TOP frame."""
+        return np.linalg.inv(self._lidar_transforms(sample_token)[1])
+
     def load_gt(
         self, sample_token: str, category_map: Optional[Dict[str, str]] = None
     ) -> List[Dict[str, Any]]:
@@ -356,8 +371,7 @@ class NuScenesMini:
         classes; ``NUSC_CATEGORY_TO_LT3D`` for the 18 LT3D classes). Unmapped categories are skipped.
         """
         cat_map = NUSC_CATEGORY_TO_DET if category_map is None else category_map
-        _T_l2e, T_lidar_to_global, _h, _fwd = self._lidar_transforms(sample_token)
-        T_global_to_lidar = np.linalg.inv(T_lidar_to_global)
+        T_global_to_lidar = self.global_to_lidar(sample_token)
 
         gt_objs: List[Dict[str, Any]] = []
         for ann in self.anns_by_sample.get(sample_token, []):
@@ -371,27 +385,11 @@ class NuScenesMini:
             if det_cls is None:
                 continue
 
-            center_g = np.array([*ann["translation"], 1.0], dtype=np.float64)
-            center_l = (T_global_to_lidar @ center_g)[:3]
-            R_obj_g = quat_to_rot(ann["rotation"])
-            R_obj_l = T_global_to_lidar[:3, :3] @ R_obj_g
-            x_axis_l = R_obj_l @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            yaw_l = wrap_angle(math.atan2(float(x_axis_l[1]), float(x_axis_l[0])))
-
-            w_n, l_n, h_n = [float(v) for v in ann["size"][:3]]
             gt_objs.append(
                 {
                     "category": det_cls,
                     "raw_category": cat["name"],
-                    "box": [
-                        round(float(center_l[0]), 4),
-                        round(float(center_l[1]), 4),
-                        round(float(center_l[2]), 4),
-                        round(l_n, 4),
-                        round(w_n, 4),
-                        round(h_n, 4),
-                        round(yaw_l, 4),
-                    ],
+                    "box": global_box_to_lidar(T_global_to_lidar, ann["translation"], ann["rotation"], ann["size"]),
                     "num_lidar_pts": int(ann.get("num_lidar_pts", 0)),
                     "num_radar_pts": int(ann.get("num_radar_pts", 0)),
                     "instance_token": str(ann.get("instance_token", "")),
