@@ -63,6 +63,10 @@ class AuthorPredsTests(unittest.TestCase):
             author_preds(_FakeDataset(), {"s0": [_box("car", float("nan"))]}, score_threshold=0.0)
         with self.assertRaisesRegex(ValueError, "s0"):
             author_preds(_FakeDataset(), {"s0": [dict(_box("car", 0.5), rotation=[0.0] * 4)]}, score_threshold=0.0)
+        with self.assertRaisesRegex(ValueError, "s0"):
+            author_preds(_FakeDataset(), {"s0": [_box("car", 0.5, translation=(float("nan"), 0, 0))]}, 0.0)
+        with self.assertRaisesRegex(ValueError, "s0"):
+            author_preds(_FakeDataset(), {"s0": [dict(_box("car", 0.5), size=[1.9, 0.0, 1.5])]}, 0.0)
         with self.assertRaises(ValueError):
             author_preds(_FakeDataset(), {}, score_threshold=1.5)
 

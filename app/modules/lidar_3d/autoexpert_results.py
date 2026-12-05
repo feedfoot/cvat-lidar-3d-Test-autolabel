@@ -40,8 +40,13 @@ def author_preds(
             name = b["detection_name"]
             if name not in LT3D_CLASSES:
                 raise ValueError(f"Sample {token}: unknown class {name!r} in the authors' results")
-            if not math.isfinite(b["detection_score"]) or np.linalg.norm(b["rotation"]) < 1e-6:
-                raise ValueError(f"Sample {token}: bad score or zero rotation in the authors' results: {b}")
+            if (
+                not math.isfinite(b["detection_score"])
+                or np.linalg.norm(b["rotation"]) < 1e-6
+                or not np.all(np.isfinite(b["translation"]))
+                or not np.all(np.asarray(b["size"], dtype=float) > 0)
+            ):
+                raise ValueError(f"Sample {token}: bad score, rotation, translation or size in the authors' results: {b}")
             cls = name if category_map is None else category_map.get(name)
             if cls is None or b["detection_score"] < score_threshold:
                 continue
