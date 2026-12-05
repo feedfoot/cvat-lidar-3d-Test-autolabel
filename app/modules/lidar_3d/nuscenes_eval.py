@@ -33,6 +33,32 @@ CLASS_RANGE_M: Dict[str, float] = {
     "barrier": 30.0,
 }
 
+# Class ranges of the LT3D config the AutoExpert authors evaluate with (nuscenes-lt3d,
+# eval/detection/configs/detection_lt3d.json). Note traffic_cone is 30 m there, 40 m above.
+LT3D_CLASS_RANGE_M: Dict[str, float] = {
+    "car": 50.0,
+    "truck": 50.0,
+    "bus": 50.0,
+    "trailer": 50.0,
+    "construction_vehicle": 50.0,
+    "emergency_vehicle": 50.0,
+    "adult": 40.0,
+    "child": 40.0,
+    "police_officer": 40.0,
+    "construction_worker": 40.0,
+    "motorcycle": 40.0,
+    "bicycle": 40.0,
+    "personal_mobility": 40.0,
+    "pushable_pullable": 40.0,
+    "stroller": 40.0,
+    "barrier": 30.0,
+    "traffic_cone": 30.0,
+    "debris": 30.0,
+}
+# LT3D computes AP with no precision/recall floor (both 0), unlike the 0.1 used below.
+LT3D_MIN_PRECISION: float = 0.0
+LT3D_MIN_RECALL: float = 0.0
+
 DISTANCE_THRESHOLDS_M: Tuple[float, ...] = (0.5, 1.0, 2.0, 4.0)
 TP_EVAL_DIST_M: float = 2.0
 MIN_PRECISION: float = 0.1
@@ -46,15 +72,26 @@ RANGE_BINS_M: Tuple[Tuple[float, float], ...] = ((0.0, 20.0), (20.0, 30.0), (30.
 STATIC_SPEED_MPS: float = 0.2
 # Classes without a meaningful front/back (excluded from flip statistics).
 NO_HEADING_CLASSES: Tuple[str, ...] = ("traffic_cone", "barrier")
-VRU_CLASSES: Tuple[str, ...] = ("pedestrian", "bicycle", "motorcycle")
+# "Ready box" thresholds (proposed, to be tuned with annotators in phase 7): a matched machine box
+# is ready to accept as is when all of these hold; otherwise the annotator has to fix it.
+READY_MATCH_DIST_M: float = 2.0
+READY_CENTER_M: float = 0.5
+READY_YAW_RAD: float = math.radians(15.0)
+READY_MIN_SIZE_IOU: float = 0.8
+VRU_CLASSES: Tuple[str, ...] = (
+    "pedestrian", "bicycle", "motorcycle",
+    "adult", "child", "police_officer", "construction_worker", "stroller", "personal_mobility",
+)
 
 
 def _box_range_m(box: Sequence[float]) -> float:
     return math.hypot(float(box[0]), float(box[1]))
 
 
-def _is_valid_gt(gt: Dict[str, Any], cls_name: str) -> bool:
-    max_r = CLASS_RANGE_M.get(cls_name, 50.0)
+def _is_valid_gt(
+    gt: Dict[str, Any], cls_name: str, class_range: Optional[Dict[str, float]] = None
+) -> bool:
+    max_r = (class_range or CLASS_RANGE_M).get(cls_name, 50.0)
     if _box_range_m(gt["box"]) > max_r:
         return False
     if "num_lidar_pts" in gt or "num_radar_pts" in gt:
@@ -64,8 +101,10 @@ def _is_valid_gt(gt: Dict[str, Any], cls_name: str) -> bool:
     return True
 
 
-def _is_valid_pred(pred: Dict[str, Any], cls_name: str) -> bool:
-    max_r = CLASS_RANGE_M.get(cls_name, 50.0)
+def _is_valid_pred(
+    pred: Dict[str, Any], cls_name: str, class_range: Optional[Dict[str, float]] = None
+) -> bool:
+    max_r = (class_range or CLASS_RANGE_M).get(cls_name, 50.0)
     return _box_range_m(pred["box"]) <= max_r
 
 
@@ -111,14 +150,17 @@ def _accumulate_matches(
     cls_name: str,
     dist_th: float,
     tp_details: Optional[List[Dict[str, Any]]] = None,
+    class_range: Optional[Dict[str, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Match sorted predictions of one class against GT per frame at ``dist_th``.
 
     When ``tp_details`` is given, one dict per true positive is appended to it with the
-    GT range, the heading error and the GT speed (None when unknown).
+    GT range, the heading error, the GT speed (None when unknown), and the frame id with the
+    matched prediction and GT dicts.
     """
-    all_preds: List[Tuple[str, float, List[float]]] = []
+    all_preds: List[Tuple[str, float, List[float], Dict[str, Any]]] = []
     gt_per_frame: Dict[str, List[List[float]]] = {}
+    gt_dicts_per_frame: Dict[str, List[Dict[str, Any]]] = {}
     gt_speed_per_frame: Dict[str, List[Optional[float]]] = {}
     total_gt = 0
 
@@ -127,19 +169,20 @@ def _accumulate_matches(
         valid_gts = [
             g
             for g in gts_by_frame.get(fid, [])
-            if str(g.get("category")) == cls_name and _is_valid_gt(g, cls_name)
+            if str(g.get("category")) == cls_name and _is_valid_gt(g, cls_name, class_range)
         ]
         frame_gts = [[float(v) for v in g["box"][:7]] for g in valid_gts]
         gt_per_frame[fid] = frame_gts
+        gt_dicts_per_frame[fid] = valid_gts
         gt_speed_per_frame[fid] = [_gt_speed(g) for g in valid_gts]
         total_gt += len(frame_gts)
 
         for p in preds_by_frame.get(fid, []):
             if str(p.get("category")) != cls_name:
                 continue
-            if not _is_valid_pred(p, cls_name):
+            if not _is_valid_pred(p, cls_name, class_range):
                 continue
-            all_preds.append((fid, float(p.get("confidence", 0.5)), [float(v) for v in p["box"][:7]]))
+            all_preds.append((fid, float(p.get("confidence", 0.5)), [float(v) for v in p["box"][:7]], p))
 
     all_preds.sort(key=lambda item: item[1], reverse=True)
     matched_gt: Dict[str, set[int]] = {fid: set() for fid in all_frames}
@@ -151,7 +194,7 @@ def _accumulate_matches(
     scale_errs = np.full(n_p, np.nan, dtype=np.float64)
     orient_errs = np.full(n_p, np.nan, dtype=np.float64)
 
-    for idx, (fid, _score, p_box) in enumerate(all_preds):
+    for idx, (fid, _score, p_box, p_dict) in enumerate(all_preds):
         frame_gts = gt_per_frame.get(fid, [])
         taken = matched_gt[fid]
         best_j = -1
@@ -176,6 +219,9 @@ def _accumulate_matches(
                     "range_m": _box_range_m(g_box),
                     "orient_err": float(orient_errs[idx]),
                     "speed": gt_speed_per_frame[fid][best_j],
+                    "frame": fid,
+                    "pred": p_dict,
+                    "gt": gt_dicts_per_frame[fid][best_j],
                 })
         else:
             fp[idx] = 1.0
@@ -183,7 +229,14 @@ def _accumulate_matches(
     return tp, fp, trans_errs, scale_errs, orient_errs, total_gt
 
 
-def _compute_101pt_ap(tp: np.ndarray, fp: np.ndarray, total_gt: int) -> float:
+def _compute_101pt_ap(
+    tp: np.ndarray,
+    fp: np.ndarray,
+    total_gt: int,
+    min_precision: float = MIN_PRECISION,
+    min_recall: float = MIN_RECALL,
+    devkit_interp: bool = False,
+) -> float:
     if total_gt <= 0 or len(tp) == 0:
         return 0.0
     cum_tp = np.cumsum(tp)
@@ -193,18 +246,22 @@ def _compute_101pt_ap(tp: np.ndarray, fp: np.ndarray, total_gt: int) -> float:
 
     # Interpolate precision onto 101 recall points (monotonically decreasing envelope).
     recall_grid = np.linspace(0.0, 1.0, 101)
-    prec_interp = np.zeros_like(recall_grid)
-    for k, r_thr in enumerate(recall_grid):
-        mask = rec >= r_thr
-        if np.any(mask):
-            prec_interp[k] = float(np.max(prec[mask]))
+    if devkit_interp:
+        # nuscenes-devkit `accumulate`: linear interpolation of raw precision, 0 past the last recall.
+        prec_interp = np.interp(recall_grid, rec, prec, right=0.0)
+    else:
+        prec_interp = np.zeros_like(recall_grid)
+        for k, r_thr in enumerate(recall_grid):
+            mask = rec >= r_thr
+            if np.any(mask):
+                prec_interp[k] = float(np.max(prec[mask]))
 
-    min_idx = int(round(100 * MIN_RECALL)) + 1
-    clipped = prec_interp[min_idx:] - MIN_PRECISION
+    min_idx = int(round(100 * min_recall)) + 1
+    clipped = prec_interp[min_idx:] - min_precision
     clipped[clipped < 0.0] = 0.0
     if len(clipped) == 0:
         return 0.0
-    return float(np.mean(clipped) / (1.0 - MIN_PRECISION))
+    return float(np.mean(clipped) / (1.0 - min_precision))
 
 
 def _flip_stats(details: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -238,10 +295,21 @@ def evaluate_nuscenes(
     preds_by_frame: Dict[str, List[Dict[str, Any]]],
     gts_by_frame: Dict[str, List[Dict[str, Any]]],
     classes: Sequence[str] = NUSC_DET_CLASSES,
+    class_range: Optional[Dict[str, float]] = None,
+    min_precision: float = MIN_PRECISION,
+    min_recall: float = MIN_RECALL,
+    devkit_interp: bool = False,
 ) -> Dict[str, Any]:
-    """Compute nuScenes-style mAP, ATE/ASE/AOE, F1@2m, and ``NDS_proxy``."""
+    """Compute nuScenes-style mAP, ATE/ASE/AOE, F1@2m, and ``NDS_proxy``.
+
+    ``mAP`` averages the classes that have GT; ``mAP_all_classes`` counts every class in
+    ``classes`` (AP 0 without GT), as the LT3D / AutoExpert evaluation does. For that setup pass
+    ``class_range=LT3D_CLASS_RANGE_M``, the ``LT3D_MIN_*`` floors and ``devkit_interp=True``
+    (the default precision envelope is never below the devkit's interpolation, so it reads higher).
+    """
     per_class: Dict[str, Dict[str, Any]] = {}
     class_aps: List[float] = []
+    all_class_aps: List[float] = []
     class_ates: List[float] = []
     class_ases: List[float] = []
     class_aoes: List[float] = []
@@ -260,7 +328,7 @@ def evaluate_nuscenes(
         # Primary 2.0m stats + TP errors
         tp_details: List[Dict[str, Any]] = []
         tp2, fp2, te2, se2, oe2, n_gt = _accumulate_matches(
-            preds_by_frame, gts_by_frame, cls_name, TP_EVAL_DIST_M, tp_details
+            preds_by_frame, gts_by_frame, cls_name, TP_EVAL_DIST_M, tp_details, class_range
         )
         flip = None if cls_name in NO_HEADING_CLASSES else _flip_stats(tp_details)
         if flip is not None:
@@ -287,16 +355,17 @@ def evaluate_nuscenes(
 
         for d_th in DISTANCE_THRESHOLDS_M:
             if abs(d_th - TP_EVAL_DIST_M) < 1e-6:
-                ap_d = _compute_101pt_ap(tp2, fp2, n_gt)
+                ap_d = _compute_101pt_ap(tp2, fp2, n_gt, min_precision, min_recall, devkit_interp)
             else:
                 tp_d, fp_d, _, _, _, _ = _accumulate_matches(
-                    preds_by_frame, gts_by_frame, cls_name, d_th
+                    preds_by_frame, gts_by_frame, cls_name, d_th, class_range=class_range
                 )
-                ap_d = _compute_101pt_ap(tp_d, fp_d, n_gt)
+                ap_d = _compute_101pt_ap(tp_d, fp_d, n_gt, min_precision, min_recall, devkit_interp)
             aps_by_dist[f"{d_th:.1f}m"] = round(ap_d, 4)
             ap_vals.append(ap_d)
 
         cls_ap = float(np.mean(ap_vals)) if n_gt > 0 else 0.0
+        all_class_aps.append(cls_ap)
         if n_gt > 0:
             class_aps.append(cls_ap)
             class_ates.append(ate)
@@ -354,6 +423,8 @@ def evaluate_nuscenes(
         "recall_2m": round(micro_r, 4),
         "f1_2m": round(micro_f1, 4),
         "mAP": round(mAP, 4),
+        "mAP_all_classes": round(float(np.mean(all_class_aps)) if all_class_aps else 0.0, 4),
+        "classes_without_gt": [c for c in classes if per_class[c]["gt_count"] == 0],
         "mATE": round(mATE, 4),
         "mASE": round(mASE, 4),
         "mAOE": round(mAOE, 4),
@@ -482,4 +553,122 @@ def evaluate_temporal_and_overlap(
             round(float(np.mean(static_yaw_jumps)), 3) if static_yaw_jumps else 0.0
         ),
         "static_yaw_jump_gt15_count": gt15_count,
+    }
+
+
+def _ready_failures(pair: Dict[str, Any], cls_name: str) -> List[str]:
+    """Reasons a matched pair is not ready (empty list = ready), ignoring the track ID."""
+    p_box, g_box = pair["pred"]["box"], pair["gt"]["box"]
+    reasons = []
+    if _center_dist_2d(p_box, g_box) >= READY_CENTER_M:
+        reasons.append("center")
+    if cls_name != "traffic_cone" and _orientation_error_aoe(p_box[6], g_box[6], cls_name) >= READY_YAW_RAD:
+        reasons.append("yaw")
+    if 1.0 - _scale_error_ase(p_box, g_box) < READY_MIN_SIZE_IOU:
+        reasons.append("size")
+    return reasons
+
+
+def evaluate_ready_boxes(
+    preds_by_frame: Dict[str, List[Dict[str, Any]]],
+    gts_by_frame: Dict[str, List[Dict[str, Any]]],
+    scene_frames: Dict[str, List[str]],
+    check_ids: bool,
+    classes: Sequence[str] = NUSC_DET_CLASSES,
+    class_range: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Share of valid GT whose machine box is ready to accept, needs a fix, or is missing.
+
+    Boxes are matched per class at ``READY_MATCH_DIST_M`` centre distance (score order, as for
+    AP). A match is ready when centre, yaw and size are within the ``READY_*`` thresholds and,
+    with ``check_ids``, its ``track_id`` equals the ID matched to the same GT ``instance_token``
+    on the previous frame of the scene (skipped for objects not matched there). An untracked box
+    (``track_id`` missing or <= 0) fails that check: in CVAT it becomes a one-frame track to merge.
+    Unmatched in-range predictions of the scored classes count as extra boxes. ``scene_frames``
+    gives the frame ids of each scene in time order. Compare ready rates only between runs
+    scored with the same ``check_ids``.
+    """
+    frame_scene: Dict[str, Tuple[str, int]] = {}
+    for scene, frames in scene_frames.items():
+        for i, fid in enumerate(frames):
+            if fid in frame_scene:
+                raise ValueError(f"Frame {fid} is listed twice in scene_frames ({frame_scene[fid][0]}, {scene})")
+            frame_scene[fid] = (scene, i)
+    unknown = (set(gts_by_frame) | set(preds_by_frame)) - set(frame_scene)
+    if unknown:
+        raise ValueError(f"{len(unknown)} frames are not in scene_frames, e.g. {sorted(unknown)[:3]}")
+
+    if check_ids and not any(
+        int(p.get("track_id", -1)) > 0 for preds in preds_by_frame.values() for p in preds
+    ):
+        raise ValueError("check_ids is set but no prediction carries a positive track_id")
+    n_frames = len(frame_scene)
+    per_class: Dict[str, Dict[str, Any]] = {}
+    totals = {"gt": 0, "ready": 0, "fix": 0, "missing": 0, "extra": 0}
+    total_reasons: Dict[str, int] = {"center": 0, "yaw": 0, "size": 0, "id": 0}
+
+    for cls_name in classes:
+        pairs: List[Dict[str, Any]] = []
+        tp, fp, _te, _se, _oe, n_gt = _accumulate_matches(
+            preds_by_frame, gts_by_frame, cls_name, READY_MATCH_DIST_M, pairs, class_range
+        )
+        pairs.sort(key=lambda d: frame_scene[d["frame"]])
+        last_ids: Dict[Tuple[str, str], Tuple[int, int]] = {}  # (scene, instance) -> (frame idx, track id)
+        reasons_count: Dict[str, int] = {"center": 0, "yaw": 0, "size": 0, "id": 0}
+        ready = 0
+        for pair in pairs:
+            scene, idx = frame_scene[pair["frame"]]
+            reasons = _ready_failures(pair, cls_name)
+            if check_ids:
+                inst = str(pair["gt"].get("instance_token") or "")
+                if not inst:
+                    raise ValueError(f"GT {cls_name} box in frame {pair['frame']} has no instance_token")
+                key = (scene, inst)
+                tid = int(pair["pred"].get("track_id", -1))
+                prev = last_ids.get(key)
+                if prev is not None and prev[0] == idx - 1 and (tid <= 0 or prev[1] != tid):
+                    reasons.append("id")
+                last_ids[key] = (idx, tid)
+            for r in reasons:
+                reasons_count[r] += 1
+            if not reasons:
+                ready += 1
+        n_tp = len(pairs)
+        row = {
+            "gt": n_gt,
+            "ready": ready,
+            "fix": n_tp - ready,
+            "missing": n_gt - n_tp,
+            "extra": int(np.sum(fp)),
+            "fail_reasons": reasons_count,
+        }
+        for k in ("ready", "fix", "missing"):
+            row[f"{k}_rate"] = round(row[k] / n_gt, 4) if n_gt else None
+        per_class[cls_name] = row
+        for k in totals:
+            totals[k] += row[k]
+        for r, c in reasons_count.items():
+            total_reasons[r] += c
+
+    gt_total = totals["gt"]
+    return {
+        "frames": n_frames,
+        "id_checked": check_ids,
+        "gt_total": gt_total,
+        "ready": totals["ready"],
+        "fix": totals["fix"],
+        "missing": totals["missing"],
+        "extra": totals["extra"],
+        "ready_rate": round(totals["ready"] / gt_total, 4) if gt_total else None,
+        "fix_rate": round(totals["fix"] / gt_total, 4) if gt_total else None,
+        "missing_rate": round(totals["missing"] / gt_total, 4) if gt_total else None,
+        "extra_per_frame": round(totals["extra"] / n_frames, 3) if n_frames else None,
+        "fail_reasons": total_reasons,
+        "thresholds": {
+            "match_dist_m": READY_MATCH_DIST_M,
+            "center_m": READY_CENTER_M,
+            "yaw_deg": round(math.degrees(READY_YAW_RAD), 2),
+            "min_size_iou": READY_MIN_SIZE_IOU,
+        },
+        "per_class": per_class,
     }

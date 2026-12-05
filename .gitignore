@@ -13,3 +13,4 @@ __pycache__/
 .DS_Store
 datasets/nuscenes/
 datasets/nuscenes_cvat/
+datasets/autoexpert/
