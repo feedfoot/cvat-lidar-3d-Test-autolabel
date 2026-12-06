@@ -142,6 +142,12 @@ class SizeTests(unittest.TestCase):
         shift = np.subtract(sized[0].cuboid_points[:2], heading_only[0].cuboid_points[:2])
         np.testing.assert_allclose(shift, 1.05 * np.array([math.cos(AXIS), math.sin(AXIS)]), atol=1e-3)
 
+    def test_view_only_answer_turns_the_heading_but_not_the_size(self) -> None:
+        frames = _parked([AXIS] * 4, length=2.5)
+        sized = _run(frames, "direction_size", _FakeExpert("rear", AXIS, lwh=None))
+        heading_only = _run(frames, "direction", _FakeExpert("rear", AXIS))
+        np.testing.assert_allclose(sized[0].cuboid_points[:9], heading_only[0].cuboid_points[:9])
+
     def test_parked_box_stays_put_when_the_ego_drives_past(self) -> None:
         # Ego goes from y=0 to y=36 past the car at y=20: the grown side must not flip mid-track.
         preds = _run(_parked([AXIS] * 4, length=2.5, ego_step=12.0), "direction_size", _FakeExpert("rear", AXIS))

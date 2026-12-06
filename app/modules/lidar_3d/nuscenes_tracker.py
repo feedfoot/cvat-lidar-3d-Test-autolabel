@@ -1110,7 +1110,8 @@ class NuScenesGlobalTracker:
                 )
 
         # The view names the hidden side only when the VLM heading matches the box axis.
-        if self.vlm_mode == "direction_size" and vlm_ans is not None and (yaw_source == "vlm" or vlm_agrees):
+        if (self.vlm_mode == "direction_size" and vlm_ans is not None and vlm_ans.lwh is not None
+                and (yaw_source == "vlm" or vlm_agrees)):
             lock_l, lock_w = vlm_hidden_size(consensus_cls, vlm_ans.view, (lock_l, lock_w), vlm_ans.lwh)
             # One sensor position (the frame asked) for the whole track: per frame, the grown side would flip
             # once the ego passes the object and the box would jump.

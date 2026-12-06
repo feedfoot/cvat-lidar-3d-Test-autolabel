@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from google.genai import types
 
 from app.modules.lidar_3d.virtual_expert import load_cache, request_params
-from app.modules.lidar_3d.vlm_batch import chunks, fetch, submit, to_inlined_request
+from app.modules.lidar_3d.virtual_expert import append_cache
+from app.modules.lidar_3d.vlm_batch import chunks, fetch, is_complete, salvage_views, submit, to_inlined_request
 
 GOOD = '{"view_direction": "rear", "dimensions": {"length": 4.6, "width": 1.9, "height": 1.5}}'
 
@@ -58,7 +59,23 @@ class BatchTests(unittest.TestCase):
         self.assertIn("view_direction", parsed.contents[0].parts[1].text)
         self.assertEqual(parsed.config.thinking_config.thinking_level, types.ThinkingLevel.LOW)
         self.assertEqual(parsed.config.response_mime_type, "application/json")
+        self.assertIsNotNone(parsed.config.response_schema)  # OpenAPI form: the JSON-schema one was not enforced
+        self.assertIsNone(parsed.config.response_json_schema)
+        self.assertNotIn("additionalProperties", json.dumps(req["config"]["response_schema"]))
         self.assertEqual(parsed.metadata, {"key": "k0"})
+
+    def test_rejected_answer_keeps_its_view_and_is_sent_again_for_the_size(self) -> None:
+        bad = {"key": "k0", "model": "gemini-3.8-flash", "thinking_level": "low", "via": "batch",
+               "error_type": "missing_key", "raw": '{"view_direction": "left_side", "dimensions": 4.75, "width": 1.9}'}
+        append_cache(self.cache, bad)
+        append_cache(self.cache, {**bad, "key": "k1", "raw": '{"view_direction": "up"}'})
+        self.assertEqual(salvage_views(self.cache), {"salvaged": 1, "no_view": 1})
+        rec = load_cache(self.cache)["k0"]
+        self.assertEqual(rec["answer"], {"view_direction": "left_side", "dimensions": None})
+        self.assertFalse(is_complete(rec))
+        client = SimpleNamespace(batches=_FakeBatches())
+        submit(client, _pending(3), self.state, self.cache, limit=2)
+        self.assertEqual([r["metadata"]["key"] for r in client.batches.created[0][1]], ["k0", "k1"])
 
     def test_chunks_respect_the_size_cap(self) -> None:
         pending = _pending(5)
@@ -77,8 +94,8 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(cache["k2"]["error_type"], "missing_key")  # the bad answer is kept as an error
         self.assertEqual((cache["k1"]["via"], cache["k1"]["usage"]["thought_tokens"]), ("batch", 160))
         self.assertEqual(fetch(client, self.state, self.cache, pending), {"fetched_before": 1})
-        self.assertEqual(submit(client, pending, self.state, self.cache), [])  # cached: nothing to send
-        self.assertEqual(len(client.batches.created), 1)
+        self.assertEqual(len(submit(client, pending, self.state, self.cache)), 1)  # only the rejected answer again
+        self.assertEqual([r["metadata"]["key"] for r in client.batches.created[1][1]], ["k2"])
 
 
 if __name__ == "__main__":

@@ -283,11 +283,12 @@ ImageLoader = Callable[[str, str], np.ndarray]
 @dataclass(frozen=True)
 class ExpertAnswer:
     """What the VLM said about one object: the side the camera sees, its heading in LIDAR_TOP (None for
-    'unknown') and its size [l, w, h] in metres."""
+    'unknown') and its size [l, w, h] in metres (None when only the view could be read, see
+    vlm_batch.salvage_views)."""
 
     view: str
     yaw_lidar: Optional[float]
-    lwh: Tuple[float, float, float]
+    lwh: Optional[Tuple[float, float, float]]
 
 
 def yaw_from_view(view: str, T_lidar_to_cam: np.ndarray, center_xy: Sequence[float]) -> Optional[float]:
@@ -388,10 +389,12 @@ class VirtualExpert:
         ans = record["answer"]
         dims = ans["dimensions"]
         self._count("answered")
+        if dims is None:
+            self._count("view_only")
         return ExpertAnswer(
             view=ans["view_direction"],
             yaw_lidar=yaw_from_view(ans["view_direction"], cam.T_lidar_to_cam, box7[:2]),
-            lwh=(float(dims["length"]), float(dims["width"]), float(dims["height"])),
+            lwh=None if dims is None else (float(dims["length"]), float(dims["width"]), float(dims["height"])),
         ), "ok"
 
 

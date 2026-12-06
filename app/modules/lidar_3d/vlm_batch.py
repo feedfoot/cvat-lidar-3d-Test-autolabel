@@ -18,11 +18,49 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List
 
-from app.modules.lidar_3d.virtual_expert import append_cache, load_cache, parse_response
+import re
+
+from app.modules.lidar_3d.virtual_expert import VIEW_DIRECTIONS, append_cache, load_cache, parse_response
+
+_RAW_VIEW = re.compile(r'"view_direction"\s*:\s*"([a-z_]+)"')
+
+
+def is_complete(record: Dict[str, Any] | None) -> bool:
+    """A cached record with a full answer (view and size); anything else may be sent again."""
+    return bool(record) and "answer" in record and record["answer"].get("dimensions") is not None
+
+
+def salvage_views(cache_path: Path) -> Dict[str, int]:
+    """Batch answers rejected for their size often still name a valid view: append a view-only answer
+    (``dimensions: None``) for each, so the heading can use it. The rejected record stays in the file."""
+    cache = load_cache(cache_path)
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    counts = {"salvaged": 0, "no_view": 0}
+    for key, rec in cache.items():
+        if rec.get("via") != "batch" or "answer" in rec:
+            continue
+        m = _RAW_VIEW.search(rec.get("raw") or "")
+        if m is None or m.group(1) not in VIEW_DIRECTIONS:
+            counts["no_view"] += 1
+            continue
+        append_cache(cache_path, {"key": key, "model": rec["model"], "thinking_level": rec["thinking_level"], "at": at,
+                                  "via": "batch_view_salvage", "salvaged_from": rec.get("error_type"),
+                                  "answer": {"view_direction": m.group(1), "dimensions": None}})
+        counts["salvaged"] += 1
+    return counts
 
 # Docs: inline requests must total under 20 MB per batch; keep a margin for the JSON around the images.
 MAX_INLINE_BYTES = 15_000_000
 DONE_STATES = ("JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED")
+
+
+def _openapi_schema(schema: Any) -> Any:
+    """``schema`` without the JSON-Schema-only ``additionalProperties`` (the OpenAPI subset has no such key)."""
+    if isinstance(schema, dict):
+        return {k: _openapi_schema(v) for k, v in schema.items() if k != "additionalProperties"}
+    if isinstance(schema, list):
+        return [_openapi_schema(v) for v in schema]
+    return schema
 
 
 def to_inlined_request(key: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -39,7 +77,9 @@ def to_inlined_request(key: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "contents": [{"role": "user", "parts": parts}],
         "config": {
             "response_mime_type": params["response_format"]["mime_type"],
-            "response_json_schema": params["response_format"]["schema"],
+            # response_json_schema came back unenforced in batch (val, 06/12: right enum, free-form dimensions);
+            # the OpenAPI-style response_schema is the other structured-output path.
+            "response_schema": _openapi_schema(params["response_format"]["schema"]),
             "thinking_config": {"thinking_level": params["generation_config"]["thinking_level"].upper()},
         },
         "metadata": {"key": key},
@@ -65,10 +105,13 @@ def load_pending(path: Path) -> Dict[str, Dict[str, Any]]:
         return {rec["key"]: rec["params"] for rec in (json.loads(line) for line in f if line.strip())}
 
 
-def submit(client: Any, pending: Dict[str, Dict[str, Any]], state_path: Path, cache_path: Path) -> List[str]:
+def submit(client: Any, pending: Dict[str, Dict[str, Any]], state_path: Path, cache_path: Path,
+           limit: int | None = None) -> List[str]:
     """Create one batch job per chunk of uncached requests; job names and their keys go to ``state_path``."""
     cached = load_cache(cache_path)
-    todo = {k: p for k, p in pending.items() if k not in cached}
+    todo = {k: p for k, p in pending.items() if not is_complete(cached.get(k))}
+    if limit is not None:
+        todo = dict(list(todo.items())[:limit])
     models = {p["model"] for p in todo.values()}
     if len(models) > 1:
         raise ValueError(f"Pending requests mix models {sorted(models)}; one model per batch")
