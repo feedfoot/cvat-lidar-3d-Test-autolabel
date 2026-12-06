@@ -9,7 +9,7 @@ Sửa cùng ngày theo ý user: quyết cổng trên nuScenes val thay vì 4 c�
 - Chỉ nuScenes; dùng lại `PROMPT_MAPS` và trọng số ft-GD của tác giả.
 - Engine cũ được thay từng phần, sau khi phần mới qua cổng; nhánh thua xoá ở GĐ6.
 - Task CVAT dùng 18 label, làm ở GĐ6 nếu GĐ3 qua cổng.
-- VLM là Claude API (`claude-opus-5-5`); chỉ thử model khác nếu G1 trượt.
+- VLM là Gemini API qua Google AI Studio (đổi ngày 06/12/2026, thay Ollama cloud; trước đó là Claude API), ngân sách VLM $20 cho cả dự án. Key `GEMINI_API_KEY` để trong `.env`, chỉ dùng key có bật thanh toán (free tier cho Google dùng dữ liệu gửi lên). GĐ1 đo 3 model: `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, mỗi model ở mức thinking thấp nhất; GĐ2 dùng model rẻ nhất đạt G1. Có structured outputs với JSON schema. Mọi model đều trượt G1 thì dừng và hỏi user.
 - GĐ5 làm cuối và tuỳ chọn.
 - Ngưỡng các cổng giữ như dưới đây, chỉnh lại sau GĐ7 khi có số đo với người.
 
@@ -88,14 +88,14 @@ Sáu vai trò hay được kể cho VLM thật ra là ba việc trong AutoExpert
 | # | Việc | Chi tiết | File / khu vực | Xong khi |
 | --- | --- | --- | --- | --- |
 | 1.1 | Chọn mẫu | Khoảng 300 vật GT, lấy từ tập cổng nếu đã tải xong (nhiều vật khác nhau hơn), không thì từ 10 cảnh mini. Chia đều theo: xe đỗ, xe chạy, người, xe 2 bánh, truck/bus; theo khoảng cách < 20 m, 20–40 m, > 40 m. Với mỗi vật chọn camera thấy rõ nhất, chiếu cuboid GT ra hộp 2D, vẽ khung xanh | `scripts/vlm_probe_gt.py` | File mẫu cố định (seed) |
-| 1.2 | Gọi VLM | Prompt đúng Hình 9 (trang 20 bài báo), đưa kèm kích thước trung bình của class lấy từ `qc_rules._PRIORS` (bảng mà `limits.py` dùng) như bài báo. Đầu ra JSON gồm `view_direction` và `dimensions`. Model mặc định `claude-opus-5-5` qua SDK `anthropic`, ép JSON bằng structured outputs. Lần đo dùng Batches API (rẻ hơn 50%) | như trên | Toàn bộ câu trả lời parse được hoặc được ghi lỗi rõ |
+| 1.2 | Gọi VLM | Prompt đúng Hình 9 (trang 20 bài báo), đưa kèm kích thước trung bình của class lấy từ `qc_rules._PRIORS` (bảng mà `limits.py` dùng) như bài báo. Đầu ra JSON gồm `view_direction` và `dimensions`. Gọi Gemini API bằng SDK chính thức `google-genai`, structured outputs với JSON schema, `thinking_level` thấp nhất model cho phép; code vẫn kiểm câu trả lời (đủ khoá, `view_direction` hợp lệ, kích thước > 0). Ghi tên model, mức thinking và ngày chạy vào báo cáo. Gọi lần lượt từng vật | như trên | Toàn bộ câu trả lời parse được hoặc được ghi lỗi rõ |
 | 1.3 | Nhãn đúng từ GT | α = yaw_GT − φ, với φ là góc tia camera → tâm vật nhìn từ trên. rear khi \|α\| < 45°, front khi \|α − π\| < 45°, left_side khi α ≈ +90°, right_side khi α ≈ −90°. **left_side nghĩa là đầu vật quay về bên trái ảnh** | như trên, kèm unit test | Test vòng yaw → nhãn → yaw lệch ≤ 45° |
-| 1.4 | Biến thể | Ảnh nguyên so với ảnh cắt có ngữ cảnh; effort low / medium / high. Cache dạng jsonl theo khoá (sample, camera, hộp, phiên bản prompt, model, effort) | `workspaces/vlm_cache/` | Chạy lại không tốn thêm tiền |
-| 1.5 | Báo cáo | Ma trận nhầm lẫn theo class và khoảng cách; % đúng đầu/đuôi; sai số kích thước so với GT và so với prior; số token, số giây và $ cho mỗi vật | `docs/autoexpert/` | Có bảng số |
+| 1.4 | Biến thể | Ảnh nguyên so với ảnh cắt có ngữ cảnh; 3 model `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.1-flash-lite`. Cache dạng jsonl theo khoá (sample, camera, hộp, phiên bản prompt, model, mức thinking), mỗi bản ghi kèm ngày chạy; lỗi mạng hay HTTP không vào cache | `workspaces/vlm_cache/` | Chạy lại không tốn thêm tiền |
+| 1.5 | Báo cáo | Ma trận nhầm lẫn theo class và khoảng cách; % đúng đầu/đuôi; sai số kích thước so với GT và so với prior; token (cả token thinking), số giây và $ cho mỗi vật, theo từng model; ước tính $ cho tập cổng | `docs/autoexpert/` | Có bảng số |
 
 **G1:** đúng đầu/đuôi ≥ 85% với car và truck/bus, ≥ 88% với người và xe 2 bánh. Kích thước của VLM chỉ được dùng ở GĐ2 nếu sai số nhỏ hơn khi lấy kích thước trung bình của class. Tham chiếu: tool hiện đúng khoảng 57% với xe đỗ và 83% với người (số xấp xỉ, suy từ tỷ lệ lật).
 - Class nào không đạt thì không dùng VLM cho class đó.
-- Không class nào đạt: thử một model khác (GPT-4o, hoặc Qwen2.5-VL-7B trên GPU thuê).
+- Không class nào đạt với cả 3 model: hỏi user có thử `gemini-4-neon` hoặc mức thinking cao hơn không.
 - Vẫn không đạt thì dừng nhánh VLM.
 - Lưu ý: hộp GT là điều kiện thuận lợi, nên GĐ2 phải đo lại trên hộp do máy tạo.
 
@@ -107,10 +107,10 @@ Sáu vai trò hay được kể cho VLM thật ra là ba việc trong AutoExpert
 | 2.2 | Đổi hướng nhìn → yaw | Tính φ từ `T_lidar_to_cam` và tâm vật, ra yaw trong hệ LiDAR | cùng module | Test vòng như 1.3 |
 | 2.3 | Gắn ở frame neo | Mỗi track hỏi 1 lần, chỉ cho các class qua G1; bỏ qua khi điểm 2D < 0,3 (ngưỡng của bài báo; dò lại cho YOLO). Trục hướng (mod π) lấy từ L-Shape với xe, từ pose với người. Chiều đầu/đuôi chọn theo thứ tự: vận tốc (vật đang chạy) > VLM > pose > cách cũ. Các nguồn mâu thuẫn → `lqs_flag=REVIEW`. Ghi lại `yaw_source` | `track_anchor_refiner.py`, `vru_heading.py` | Test trên track tổng hợp |
 | 2.4 | Kích thước | Chiều nào LiDAR thấy đủ thì giữ; chiều bị khuất lấy từ VLM; kẹp theo `limits.py` | `track_anchor_refiner.py` | Test: vật chỉ thấy đuôi thì chiều dài lấy từ VLM |
-| 2.5 | Bật/tắt để đo | Một trường `vlm_mode: off\|direction\|direction_size` trong `NuScenesPipelineConfig`. Bật mà thiếu key → `ConfigurationError` ở preflight | `nuscenes_pipeline.py`, `adapter.py` | `nuscenes_tune_eval.py` chạy được cả hai chế độ |
+| 2.5 | Bật/tắt để đo | Một trường `vlm_mode: off\|direction\|direction_size` trong `NuScenesPipelineConfig`. Bật mà thiếu `GEMINI_API_KEY` hoặc không gọi được Gemini API → `ConfigurationError` ở preflight | `nuscenes_pipeline.py`, `adapter.py` | `nuscenes_tune_eval.py` chạy được cả hai chế độ |
 | 2.6 | Thuộc tính CVAT | Thêm `vlm_view` và `yaw_source` | `scripts/nuscenes_prepare_cvat_task.py`, `adapter._prelabel_attributes` | Thấy thuộc tính trên hộp trong CVAT |
-| 2.7 | Đo | Trên tập cổng: bốn số của thước đo mới, tỷ lệ lật (xe đỗ, VRU), mAOE, mASE (tách riêng vật bị che), BEV IoU ≥ 0,7, mAP 10 class; số lần gọi VLM, $ và thời gian mỗi cảnh. Chạy VLM trên cả tập cổng tốn tiền: ước tính trên tập nhanh, báo user, rồi mới chạy bằng Batches API | skill `measure-on-gt` | Bảng trước/sau |
-| 2.8 | Đưa vào CVAT (sau khi qua G2) | Sidecar thêm `anthropic`, đọc key từ `.env`, mount thư mục cache VLM; preflight báo lỗi rõ khi thiếu. Chạy Auto Label trên job 62 (job rỗng dành để thử ghi): xem hộp, `yaw_source`, `vlm_view` và cờ REVIEW trong Auto QC; rồi dùng undo receipt trả job 62 về rỗng | `requirements.txt`, compose của sidecar, `adapter.py` | Hộp và thuộc tính trong CVAT khớp lần chạy offline cùng cảnh; job 62 rỗng lại |
+| 2.7 | Đo | Trên tập cổng: bốn số của thước đo mới, tỷ lệ lật (xe đỗ, VRU), mAOE, mASE (tách riêng vật bị che), BEV IoU ≥ 0,7, mAP 10 class; số lần gọi VLM, $ và thời gian mỗi cảnh. Dùng model rẻ nhất đạt G1, chạy tập cổng bằng Batch API (rẻ 50%). Ước tính $ trên tập nhanh, báo user, rồi mới chạy; ngân sách VLM tổng $20. Giá `gemini-3.8-flash` gấp đôi từ 01/01/2027 | skill `measure-on-gt` | Bảng trước/sau |
+| 2.8 | Đưa vào CVAT (sau khi qua G2) | Sidecar gọi Gemini API bằng `google-genai`; đọc `GEMINI_API_KEY` và tên model từ `.env`; mount thư mục cache VLM; preflight gọi thử một lần, báo lỗi rõ khi thiếu key hoặc không gọi được, không in key ra log. Chạy Auto Label trên job 62 (job rỗng dành để thử ghi): xem hộp, `yaw_source`, `vlm_view` và cờ REVIEW trong Auto QC; rồi dùng undo receipt trả job 62 về rỗng | compose của sidecar, `.env`, `adapter.py` | Hộp và thuộc tính trong CVAT khớp lần chạy offline cùng cảnh; job 62 rỗng lại |
 
 **G2:** trên tập cổng, so với mốc ở 0.7: tỷ lệ lật của xe đỗ còn ≤ một nửa mốc, của VRU còn ≤ 80% mốc (trên mini_val tương ứng 43% → ≤ 21,5% và 17,3% → ≤ 14%); tỷ lệ hộp dùng được ngay tăng; mAP ≥ mốc − 0,005. `direction_size` chỉ bật nếu mASE thấp hơn `direction` (bài báo: VLM giúp kích thước rất ít, mASE 0,538 → 0,535). Đạt thì `vlm_mode` mặc định bật và làm 2.8; không đạt thì để tắt và ghi lý do.
 
@@ -174,11 +174,13 @@ Các phần mới đã vào CVAT dần khi qua cổng (2.8, 3.5, sau G4). Kiểm
 
 | Rủi ro | Phát hiện ở | Xử lý |
 | --- | --- | --- |
-| VLM đoán hướng kém | G1 | Đổi model, hoặc bỏ nhánh VLM |
+| VLM đoán hướng kém | G1 | Thử `gemini-4-neon` hoặc mức thinking cao hơn (hỏi user); vẫn kém thì bỏ nhánh VLM |
 | GroundingDINO làm class thường kém đi | G3 | Ghép YOLO (class thường) với GroundingDINO (class hiếm) |
 | Bản port MHT lệch code gốc | 4.2 | Test tổng hợp và so từng hộp với kết quả 3D của tác giả |
 | CVAT 2.81 không khớp bản vá 2.74.1 | 0.8 | Kiểm ngay tuần 1 |
-| Chi phí VLM cao, nhất là khi chạy cả tập cổng | 1.5, 2.7 | Hỏi theo track, cache, Batches API; ước tính trên tập nhanh và báo user trước khi chạy cả tập |
+| Chi phí VLM cao, nhất là khi chạy cả tập cổng | 1.5, 2.7 | Hỏi theo track, cache; đếm token ở G1, ước tính trên tập nhanh và báo user trước khi chạy cả tập |
+| Google đổi model hoặc giá (model bị chuyển sang model khác, giá `gemini-3.8-flash` gấp đôi từ 01/01/2027) | G1 trở đi | Ghi tên model và ngày chạy; trước mỗi lần đo cổng xem trang giá và trang deprecations, chạy lại 10 vật pilot nếu model đổi |
+| Ảnh gửi lên Google; Auto Label cần mạng và key | 2.8 | Chỉ dùng gói trả phí: trang giá ghi dữ liệu gói trả phí không dùng để cải thiện sản phẩm, còn free tier thì có. Hợp với nuScenes, dữ liệu khác phải xem lại. Preflight báo lỗi rõ khi không gọi được |
 | Tải nuScenes val nặng và lâu | 0.2 | Bắt đầu ngày 1, chạy nền; trong lúc chờ làm trên tập nhanh; thiếu thì dùng tạm các cảnh val đã có |
 | Kết quả tác giả không phủ đủ val | 0.4, 3.1 | Kiểm ngay khi tải; chỉ so với tác giả trên các cảnh có kết quả |
 | Tập nhanh nhỏ (~160 frame), số dao động | Hằng ngày | Không dùng để quyết cổng; báo kèm số vật của từng class |
