@@ -105,19 +105,27 @@ def load_pending(path: Path) -> Dict[str, Dict[str, Any]]:
         return {rec["key"]: rec["params"] for rec in (json.loads(line) for line in f if line.strip())}
 
 
+def _load_state(state_path: Path) -> Dict[str, Any]:
+    return json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {"jobs": []}
+
+
+def to_send(pending: Dict[str, Dict[str, Any]], state_path: Path, cache_path: Path,
+            limit: int | None = None) -> Dict[str, Dict[str, Any]]:
+    """What ``submit`` would send: no full answer yet, not in a running job, at most ``limit`` requests."""
+    cached = load_cache(cache_path)
+    in_flight = {k for job in _load_state(state_path)["jobs"] if job.get("fetched") is None for k in job["keys"]}
+    todo = [k for k in pending if not is_complete(cached.get(k)) and k not in in_flight]
+    return {k: pending[k] for k in todo[:limit]}
+
+
 def submit(client: Any, pending: Dict[str, Dict[str, Any]], state_path: Path, cache_path: Path,
            limit: int | None = None) -> List[str]:
-    """Create one batch job per chunk of uncached requests; job names and their keys go to ``state_path``."""
-    cached = load_cache(cache_path)
-    todo = {k: p for k, p in pending.items() if not is_complete(cached.get(k))}
-    if limit is not None:
-        todo = dict(list(todo.items())[:limit])
+    """Create one batch job per chunk of ``to_send``; job names and their keys go to ``state_path``."""
+    todo = to_send(pending, state_path, cache_path, limit)
     models = {p["model"] for p in todo.values()}
     if len(models) > 1:
         raise ValueError(f"Pending requests mix models {sorted(models)}; one model per batch")
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {"jobs": []}
-    in_flight = {k for job in state["jobs"] if job.get("fetched") is None for k in job["keys"]}
-    todo = {k: p for k, p in todo.items() if k not in in_flight}
+    state = _load_state(state_path)
     names: List[str] = []
     for keys in chunks(todo):
         model = todo[keys[0]]["model"]

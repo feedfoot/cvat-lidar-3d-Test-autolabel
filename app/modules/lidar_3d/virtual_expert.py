@@ -174,10 +174,15 @@ def render_variant(image: np.ndarray, b: Sequence[float], variant: str) -> np.nd
 
 
 def load_cache(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Last record per key, except that an error never replaces an answer (a question sent again may fail)."""
+    cache: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
-        return {}
+        return cache
     with path.open(encoding="utf-8") as f:
-        return {rec["key"]: rec for rec in (json.loads(line) for line in f if line.strip())}
+        for rec in (json.loads(line) for line in f if line.strip()):
+            if "answer" in rec or "answer" not in cache.get(rec["key"], {}):
+                cache[rec["key"]] = rec
+    return cache
 
 
 def append_cache(path: Path, record: Dict[str, Any]) -> None:

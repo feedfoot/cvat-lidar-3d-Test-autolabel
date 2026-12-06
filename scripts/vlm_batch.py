@@ -18,8 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.modules.lidar_3d.vlm_batch import chunks, fetch, is_complete, load_pending, salvage_views, submit  # noqa: E402
-from app.modules.lidar_3d.virtual_expert import PIPELINE_CACHE_PATH, api_key, load_cache  # noqa: E402
+from app.modules.lidar_3d.vlm_batch import chunks, fetch, load_pending, salvage_views, submit, to_send  # noqa: E402
+from app.modules.lidar_3d.virtual_expert import PIPELINE_CACHE_PATH, api_key  # noqa: E402
 
 PENDING_PATH = PIPELINE_CACHE_PATH.with_name("pending.jsonl")
 STATE_PATH = PIPELINE_CACHE_PATH.with_name("batches.json")
@@ -29,16 +29,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("action", choices=["plan", "submit", "fetch", "salvage"],
                         help="plan: count only, no call; salvage: keep the view of rejected batch answers, no call")
-    parser.add_argument("--limit", type=int, default=None, help="submit: send only the first N requests (a probe)")
+    parser.add_argument("--limit", type=int, default=None, help="plan, submit: only the first N requests (a probe)")
     args = parser.parse_args()
     if args.action == "salvage":
         print(f"View-only answers: {salvage_views(PIPELINE_CACHE_PATH)}")
         return 0
     pending = load_pending(PENDING_PATH)
-    cached = load_cache(PIPELINE_CACHE_PATH)
-    todo = {k: p for k, p in pending.items() if not is_complete(cached.get(k))}
-    print(f"{len(pending)} queued, {len(pending) - len(todo)} already cached, {len(todo)} to send "
-          f"in {len(chunks(todo))} batch job(s)")
+    if args.action != "fetch":
+        todo = to_send(pending, STATE_PATH, PIPELINE_CACHE_PATH, args.limit)
+        print(f"{len(pending)} queued, {len(todo)} to send in {len(chunks(todo))} batch job(s)")
     if args.action == "plan":
         return 0
     from google import genai

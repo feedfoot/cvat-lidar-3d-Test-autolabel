@@ -12,7 +12,7 @@ from google.genai import types
 
 from app.modules.lidar_3d.virtual_expert import load_cache, request_params
 from app.modules.lidar_3d.virtual_expert import append_cache
-from app.modules.lidar_3d.vlm_batch import chunks, fetch, is_complete, salvage_views, submit, to_inlined_request
+from app.modules.lidar_3d.vlm_batch import chunks, fetch, is_complete, salvage_views, submit, to_inlined_request, to_send
 
 GOOD = '{"view_direction": "rear", "dimensions": {"length": 4.6, "width": 1.9, "height": 1.5}}'
 
@@ -76,6 +76,16 @@ class BatchTests(unittest.TestCase):
         client = SimpleNamespace(batches=_FakeBatches())
         submit(client, _pending(3), self.state, self.cache, limit=2)
         self.assertEqual([r["metadata"]["key"] for r in client.batches.created[0][1]], ["k0", "k1"])
+        self.assertEqual(list(to_send(_pending(3), self.state, self.cache, limit=2)), ["k2"])  # k0, k1 in flight
+
+    def test_failed_resend_does_not_replace_the_salvaged_view(self) -> None:
+        view_only = {"key": "k0", "answer": {"view_direction": "rear", "dimensions": None}}
+        append_cache(self.cache, view_only)
+        append_cache(self.cache, {"key": "k0", "error_type": "batch_error", "error": "internal"})
+        self.assertEqual(load_cache(self.cache)["k0"], view_only)
+        full = {"key": "k0", "answer": json.loads(GOOD)}
+        append_cache(self.cache, full)
+        self.assertEqual(load_cache(self.cache)["k0"], full)
 
     def test_chunks_respect_the_size_cap(self) -> None:
         pending = _pending(5)
