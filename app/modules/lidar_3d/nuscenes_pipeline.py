@@ -14,11 +14,12 @@ import logging
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
+from app.core.exceptions import ConfigurationError
 from app.modules.lidar_3d.nuscenes_detector2d import Det2D, _bbox_iou_xyxy
 from app.modules.lidar_3d.nuscenes_profile import (
     NUSC_DET_CLASSES,
@@ -38,6 +39,10 @@ from app.modules.lidar_3d.pose_frustum_runner import (
     box7_to_heading_cuboid16,
     ensure_pose_frustum_on_path,
 )
+
+
+if TYPE_CHECKING:
+    from app.modules.lidar_3d.virtual_expert import VirtualExpert  # imports this module
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +172,9 @@ class NuScenesPipelineConfig:
     lidar_first_voxel_res_m: float = 0.20
     lidar_first_dense_pts: int = 40
     min_vehicle_pts: int = 0
+    # Virtual expert (VLM): "off", "direction" (front/rear of cars, trucks, buses) or "direction_size"
+    # (also the side LiDAR cannot see). See virtual_expert.py; needs an expert passed to the pipeline.
+    vlm_mode: str = "off"
 
     def to_dict(self) -> Dict[str, Any]:
         raw = asdict(self)
@@ -240,6 +248,10 @@ class NuScenesPipelineConfig:
             "lidar_first_dense_pts",
             "min_vehicle_pts",
         )
+        if "vlm_mode" in data:
+            if data["vlm_mode"] not in ("off", "direction", "direction_size"):
+                raise ConfigurationError(f"vlm_mode must be off, direction or direction_size, got {data['vlm_mode']!r}")
+            cfg.vlm_mode = str(data["vlm_mode"])
         if data.get("vru_heading_mode") in ("full", "simplified"):
             cfg.vru_heading_mode = str(data["vru_heading_mode"])
         for fld in scalar_fields:
@@ -518,9 +530,15 @@ class NuScenesFrustumPipeline:
         project_root: Path | str,
         *,
         config: Optional[NuScenesPipelineConfig] = None,
+        expert: Optional["VirtualExpert"] = None,
     ) -> None:
         self.project_root = Path(project_root).expanduser().resolve()
         self.config = config or load_tuned_config()
+        if self.config.vlm_mode != "off" and expert is None:
+            raise ConfigurationError(
+                f"vlm_mode={self.config.vlm_mode!r} needs a virtual expert (virtual_expert.make_expert)"
+            )
+        self.expert = expert
 
         ensure_pose_frustum_on_path(self.project_root)
         from pose_frustum.box_fitting.l_shape_fitter import LShapeBoxFitter
@@ -2137,7 +2155,7 @@ class NuScenesFrustumPipeline:
             )
             seq_records.append((fidx, calib, cands))
 
-        tracker = NuScenesGlobalTracker(self.config)
+        tracker = NuScenesGlobalTracker(self.config, expert=self.expert)
         return tracker.refine_sequence(seq_records)
 
     def process(

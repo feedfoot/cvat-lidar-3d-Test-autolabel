@@ -65,6 +65,21 @@ def _build_cvat_labels(models_mod: Any) -> List[Any]:
                 values=[""],
                 default_value="",
             ),
+            # Written only when the pipeline runs with vlm_mode on (virtual expert).
+            models_mod.AttributeRequest(
+                name="yaw_source",
+                mutable=True,
+                input_type=models_mod.InputTypeEnum("text"),
+                values=[""],
+                default_value="",
+            ),
+            models_mod.AttributeRequest(
+                name="vlm_view",
+                mutable=True,
+                input_type=models_mod.InputTypeEnum("text"),
+                values=[""],
+                default_value="",
+            ),
         ]
         return [
             models_mod.PatchedLabelRequest(name=cls_name, type="cuboid", attributes=attrs)

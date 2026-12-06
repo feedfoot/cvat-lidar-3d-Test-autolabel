@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,15 @@ from app.modules.lidar_3d.nuscenes_profile import (
 )
 from app.modules.lidar_3d.pose_frustum_runner import CuboidPrediction3D
 from app.modules.lidar_3d.sequence_postprocess import postprocess_sequence
+from app.modules.lidar_3d.virtual_expert import (
+    EXPERT_MODES,
+    PIPELINE_CACHE_PATH,
+    VLM_MODES,
+    VirtualExpert,
+    make_expert,
+)
+
+PENDING_PATH = PIPELINE_CACHE_PATH.with_name("pending.jsonl")
 
 EVAL_DIR = PROJECT_ROOT / "datasets" / "nuscenes_cvat" / "eval"
 CACHE_DIR = PROJECT_ROOT / "datasets" / "nuscenes_cvat" / "cache" / "det2d"
@@ -205,8 +215,9 @@ def _evaluate_pipeline_tokens(
     cache_dir: Path,
     detector: Optional[NuScenesDetector2D] = None,
     postprocess: bool = True,
+    expert: Optional[VirtualExpert] = None,
 ) -> Dict[str, Any]:
-    pipeline = NuScenesFrustumPipeline(PROJECT_ROOT, config=cfg)
+    pipeline = NuScenesFrustumPipeline(PROJECT_ROOT, config=cfg, expert=expert)
     det = detector or NuScenesDetector2D(PROJECT_ROOT)
     preds_by_frame: Dict[str, List[Dict[str, Any]]] = {}
     gts_by_frame: Dict[str, List[Dict[str, Any]]] = {}
@@ -610,12 +621,28 @@ def _ready_line(r: Dict[str, Any]) -> str:
     )
 
 
+def _image_loader(ds: NuScenesMini):
+    """Camera image of a sample for the virtual expert; a missing or unreadable file fails loudly."""
+
+    def load(sample_token: str, camera: str) -> np.ndarray:
+        path = ds.image_paths(sample_token).get(camera)
+        image = cv2.imread(str(path)) if path is not None else None
+        if image is None:
+            raise FileNotFoundError(f"Sample {sample_token}: no readable {camera} image ({path})")
+        return image
+
+    return load
+
+
 def stage_eval(
     ds: NuScenesMini,
     out_dir: Path,
     cache_dir: Path,
     vru_heading_mode: str = "full",
     author_dir: Optional[Path] = None,
+    vlm_mode: str = "off",
+    expert_mode: str = "cache_only",
+    only_sets: Optional[List[str]] = None,
 ) -> None:
     """Evaluate tuned pipeline on held-out ``mini_val`` and ``scene-0061`` (10f & full).
 
@@ -627,11 +654,24 @@ def stage_eval(
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_tuned_config()
     cfg.vru_heading_mode = vru_heading_mode
+    cfg.vlm_mode = vlm_mode
     suffix = "" if vru_heading_mode == "full" else f"_{vru_heading_mode}"
     det = NuScenesDetector2D(PROJECT_ROOT)
+    expert = make_expert(vlm_mode, expert_mode, _image_loader(ds))
+    if expert is not None:
+        suffix += f"_vlm-{vlm_mode}"
 
-    for tag, tokens in _eval_sets(ds):
-        metrics = _evaluate_pipeline_tokens(ds, tokens, cfg, cache_dir, detector=det)
+    sets = [(tag, toks) for tag, toks in _eval_sets(ds) if not only_sets or tag in only_sets]
+    if not sets:
+        raise SystemExit(f"No eval set named {only_sets} has data")
+    for tag, tokens in sets:
+        if expert is not None:
+            expert.stats.clear()  # per set; `pending` keeps growing: it is the batch to send
+        metrics = _evaluate_pipeline_tokens(ds, tokens, cfg, cache_dir, detector=det, expert=expert)
+        if expert is not None:
+            metrics["vlm"] = {"mode": vlm_mode, "expert_mode": expert_mode, "stats": dict(expert.stats),
+                              "pending": len(expert.pending)}
+            print(f"VLM [{tag}]: {metrics['vlm']}")
         print(format_eval_table(metrics, title=f"Tuned Pipeline ({tag}, VRU heading: {vru_heading_mode})"))
         print(f"Temporal & overlap [{tag}]: {metrics.get('temporal_and_overlap', {})}")
         print(f"Ready boxes [{tag}]: {_ready_line(metrics['ready_boxes'])}")
@@ -666,6 +706,13 @@ def stage_eval(
                 f"F1@2m {base['f1_2m']:.4f} -> {metrics['f1_2m']:.4f}"
             )
 
+    if expert is not None and expert.pending:
+        # Requests the cache could not answer, for the Batch API (GĐ2-07); rerun with cache_only afterwards.
+        PENDING_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with PENDING_PATH.open("w", encoding="utf-8") as fh:
+            for key, params in expert.pending.items():
+                fh.write(json.dumps({"key": key, "params": params}) + "\n")
+        print(f"VLM: {len(expert.pending)} requests to send -> {PENDING_PATH}")
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="nuScenes offline GT priors, cache, tuning & eval.")
@@ -692,6 +739,16 @@ def main() -> int:
         default=None,
         help="eval stage: folder with the AutoExpert authors' 3D_results_<set>.json, scored on val4 and val",
     )
+    parser.add_argument(
+        "--vlm-mode", choices=list(VLM_MODES), default="off",
+        help="eval stage: virtual expert for car / truck / bus heading (and hidden size with direction_size)",
+    )
+    parser.add_argument(
+        "--expert-mode", choices=list(EXPERT_MODES), default="cache_only",
+        help="eval stage: live calls the paid Gemini API; collect queues misses for the Batch API; "
+             "cache_only (default) never calls",
+    )
+    parser.add_argument("--sets", nargs="+", default=None, help="eval stage: only these sets (e.g. val4)")
     args = parser.parse_args()
 
     ds = NuScenesMini(dataroot=args.dataroot, version=args.version)
@@ -702,7 +759,8 @@ def main() -> int:
     elif args.stage == "tune":
         stage_tune(ds, args.out_dir, args.cache_dir)
     elif args.stage == "eval":
-        stage_eval(ds, args.out_dir, args.cache_dir, vru_heading_mode=args.vru_heading_mode, author_dir=args.author_dir)
+        stage_eval(ds, args.out_dir, args.cache_dir, vru_heading_mode=args.vru_heading_mode, author_dir=args.author_dir,
+                   vlm_mode=args.vlm_mode, expert_mode=args.expert_mode, only_sets=args.sets)
     return 0
 
 

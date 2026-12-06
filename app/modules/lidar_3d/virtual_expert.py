@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from app.core.exceptions import ConfigurationError
 from app.modules.lidar_3d.nuscenes_pipeline import _box_corners_3d
 from app.modules.lidar_3d.nuscenes_profile import wrap_angle
 from app.modules.lidar_3d.qc_rules import _PRIORS
@@ -260,7 +261,7 @@ def api_key(env_file: Path = PROJECT_ROOT / ".env") -> str:
 
         key = dotenv_values(str(env_file)).get(API_KEY_ENV)
     if not key:
-        raise SystemExit(f"{API_KEY_ENV} is not set (environment or {env_file}); no call was made")
+        raise ConfigurationError(f"{API_KEY_ENV} is not set (environment or {env_file}); no call was made")
     return key
 
 
@@ -392,3 +393,29 @@ class VirtualExpert:
             yaw_lidar=yaw_from_view(ans["view_direction"], cam.T_lidar_to_cam, box7[:2]),
             lwh=(float(dims["length"]), float(dims["width"]), float(dims["height"])),
         ), "ok"
+
+
+def make_expert(vlm_mode: str, expert_mode: str, image_loader: ImageLoader, *, client: Any = None,
+                cache_path: Path = PIPELINE_CACHE_PATH) -> Optional[VirtualExpert]:
+    """Preflight for ``vlm_mode``: None when off, else a ready expert.
+
+    Live mode without a client builds one from GEMINI_API_KEY and checks the key and the model with one
+    ``models.get`` (metadata, not billed). Any failure is a ConfigurationError, before the first frame.
+    """
+    if vlm_mode not in VLM_MODES:
+        raise ConfigurationError(f"vlm_mode must be one of {VLM_MODES}, got {vlm_mode!r}")
+    if vlm_mode == "off":
+        return None
+    if expert_mode not in EXPERT_MODES:
+        raise ConfigurationError(f"Virtual expert mode must be one of {EXPERT_MODES}, got {expert_mode!r}")
+    if expert_mode == "live" and client is None:
+        from google import genai
+
+        client = genai.Client(api_key=api_key())
+        try:
+            client.models.get(model=VLM_MODEL)
+        except Exception as exc:  # the SDK raises several error types; the message may echo request details
+            raise ConfigurationError(
+                f"Gemini API not reachable for {VLM_MODEL} ({type(exc).__name__}, code {getattr(exc, 'code', '?')})"
+            ) from None
+    return VirtualExpert(client, image_loader, mode=expert_mode, cache_path=cache_path)

@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from app.core.exceptions import ConfigurationError
 from app.modules.lidar_3d.nuscenes_profile import NuScenesFrameCalib, wrap_angle
 from app.modules.lidar_3d.pose_frustum_runner import (
     CuboidPrediction3D,
@@ -25,11 +26,17 @@ from app.modules.lidar_3d.pose_frustum_runner import (
 
 if TYPE_CHECKING:
     from app.modules.lidar_3d.nuscenes_pipeline import NuScenesPipelineConfig
+    from app.modules.lidar_3d.virtual_expert import ExpertAnswer, VirtualExpert
 
 RIGID_VEHICLE_CLASSES = ("car", "truck", "bus", "trailer", "construction_vehicle")
 TWO_WHEELER_CLASSES = ("bicycle", "motorcycle")
 SMALL_VRU_CLASSES = ("pedestrian", "traffic_cone", "barrier")
 VRU_BRANCH_CLASSES = ("pedestrian", "bicycle", "motorcycle", "traffic_cone")
+
+# A VLM heading further than this from the LiDAR axis (mod pi) disagrees with it: keep the old sign, flag REVIEW.
+VLM_AXIS_TOL_RAD = math.radians(45.0)
+# Below this smoothed speed the velocity says nothing about the heading (same gate as the yaw alignment).
+MOVING_SPEED_MPS = 0.65
 
 CLASS_RANGE_LIMIT_M: Dict[str, float] = {
     "car": 50.0,
@@ -61,6 +68,7 @@ class FrameCandidate3D:
     branch_attr: str
     camera: str
     is_monocular: bool = False
+    vlm_view: str = ""  # view label the virtual expert gave the track, "" when not asked
 
 
 def bev_oriented_overlap(b1: Sequence[float], b2: Sequence[float]) -> Tuple[float, float]:
@@ -244,6 +252,37 @@ def _axis_angle_diff(a: float, b: float) -> float:
     """Angle between two axes (mod pi), in [0, pi/2]."""
     d = abs(wrap_angle(float(a) - float(b))) % math.pi
     return min(d, math.pi - d)
+
+
+def vlm_hidden_size(cls_type: str, view: str, lw: Tuple[float, float], vlm_lwh: Sequence[float]) -> Tuple[float, float]:
+    """(l, w) with the side the camera cannot see taken from the VLM when it is longer, clamped by limits.py.
+
+    Seen from the front or rear, LiDAR misses the length; seen from a side, the width.
+    """
+    from app.modules.lidar_3d.tools.limits import class_limits  # lazy: limits -> qc_rules -> this module
+
+    idx = {"front": 0, "rear": 0, "left_side": 1, "right_side": 1}.get(view)
+    if idx is None:
+        return lw
+    lim = class_limits(cls_type)
+    if lim is None:
+        raise ValueError(f"No size limits for class {cls_type!r}")
+    out = list(lw)
+    lo, hi = lim[idx]
+    out[idx] = max(out[idx], min(max(float(vlm_lwh[idx]), lo), hi))
+    return out[0], out[1]
+
+
+def grow_away_from_sensor(box_g: np.ndarray, lw: Tuple[float, float], sensor_xy: np.ndarray) -> np.ndarray:
+    """Box resized to `lw`, the centre moved so the face nearest the sensor stays where LiDAR saw it."""
+    out = box_g.copy()
+    yaw = float(box_g[6])
+    for idx, u in ((0, np.array([math.cos(yaw), math.sin(yaw)])), (1, np.array([-math.sin(yaw), math.cos(yaw)]))):
+        grow = float(lw[idx]) - float(box_g[3 + idx])
+        side = 1.0 if float(np.dot(box_g[:2] - sensor_xy, u)) >= 0.0 else -1.0
+        out[:2] += side * u * grow / 2.0
+        out[3 + idx] = float(lw[idx])
+    return out
 
 
 def box_lidar_to_global(box7: Sequence[float], T_l2g: np.ndarray) -> np.ndarray:
@@ -435,11 +474,27 @@ class _TrackRecord:
         return coef[0], coef[1], float(np.median(resid))
 
 
+def _sensor_xy(calib: NuScenesFrameCalib) -> np.ndarray:
+    if calib.T_lidar_to_global is None:
+        raise ValueError(f"Sample {calib.sample_token}: no LiDAR pose to place the resized box")
+    return np.asarray(calib.T_lidar_to_global, dtype=np.float64)[:2, 3]
+
+
 class NuScenesGlobalTracker:
     """Global-frame Hungarian tracker with RTS smoothing, static yaw locking & gap fill."""
 
-    def __init__(self, config: Optional["NuScenesPipelineConfig"] = None) -> None:
+    def __init__(
+        self, config: Optional["NuScenesPipelineConfig"] = None, expert: Optional["VirtualExpert"] = None
+    ) -> None:
         self.config = config
+        from app.modules.lidar_3d.virtual_expert import VLM_MODES  # lazy: import cycle via qc_rules
+
+        self.vlm_mode = str(getattr(config, "vlm_mode", "off"))
+        if self.vlm_mode not in VLM_MODES:
+            raise ConfigurationError(f"vlm_mode must be one of {VLM_MODES}, got {self.vlm_mode!r}")
+        if self.vlm_mode != "off" and expert is None:
+            raise ConfigurationError(f"vlm_mode={self.vlm_mode!r} needs a virtual expert")
+        self.expert = expert if self.vlm_mode != "off" else None
         self.max_track_age = int(getattr(config, "max_track_age", 3))
         self.static_disp_thresh_m = float(getattr(config, "static_disp_thresh_m", 0.80))
         self.static_speed_thresh_mps = float(getattr(config, "static_speed_thresh_mps", 0.45))
@@ -824,6 +879,37 @@ class NuScenesGlobalTracker:
                     merged.update((ia, ib))
         return list(by_id.values())
 
+    def _ask_expert(
+        self,
+        tr: _TrackRecord,
+        cls_type: str,
+        frame_records: List[Tuple[int, NuScenesFrameCalib, List[FrameCandidate3D]]],
+    ) -> Tuple[Optional[float], Optional["ExpertAnswer"], int]:
+        """VLM heading (global frame), answer and seq_pos of the frame asked, for the track's best camera view.
+
+        Nones (and seq_pos -1) when not asked.
+        """
+        from app.modules.lidar_3d.virtual_expert import MIN_SCORE_2D, VLM_CLASSES  # lazy: import cycle via qc_rules
+
+        if self.expert is None or cls_type not in VLM_CLASSES:
+            return None, None, -1
+        seen = [
+            o for o in tr.obs
+            if o.cand.score2d >= MIN_SCORE_2D and o.cand.num_pts > 0
+            and o.cand.camera in frame_records[o.seq_pos][1].cameras
+        ]
+        if not seen:
+            return None, None, -1
+        o = max(seen, key=lambda x: x.weight)
+        calib = frame_records[o.seq_pos][1]
+        ans, _why = self.expert.ask(calib.sample_token, calib.cameras[o.cand.camera], o.cand.box7, cls_type)
+        if ans is None or ans.yaw_lidar is None:
+            return None, ans, o.seq_pos
+        if calib.T_lidar_to_global is None:
+            raise ValueError(f"Sample {calib.sample_token}: no LiDAR pose for the VLM heading")
+        T = np.asarray(calib.T_lidar_to_global, dtype=np.float64)
+        return wrap_angle(ans.yaw_lidar + math.atan2(T[1, 0], T[0, 0])), ans, o.seq_pos
+
     def _refine_single_track(
         self,
         tr: _TrackRecord,
@@ -898,10 +984,15 @@ class NuScenesGlobalTracker:
                 is_stationary = tr.mode == "static" and (len(obs) >= 4 or is_stationary)
 
         refined_boxes_g: List[np.ndarray] = []
+        vlm_ans: Optional["ExpertAnswer"] = None
+        vlm_sp = -1
+        yaw_source = ""  # "" keeps each observation's own source
+        vlm_conflict = False
+        vlm_agrees = False  # a fast mover's velocity and the VLM point the same way
         if is_stationary:
             if len(obs) == 1:
                 cx_g, cy_g, cz_g = pos_arr[0]
-                yaw_g = float(yaw_arr[0])
+                yaw_g = axis_yaw = float(yaw_arr[0])
             else:
                 if consensus_cls in heavy_vehicle_classes and max_pts >= 200:
                     pose_weights = np.asarray(size_weights, dtype=np.float64)
@@ -932,6 +1023,14 @@ class NuScenesGlobalTracker:
                     )
                 )
                 yaw_g = wrap_angle(axis_yaw if sign_vote >= 0.0 else axis_yaw + math.pi)
+            # LiDAR keeps the axis; the VLM only picks which end is the front.
+            vlm_yaw, vlm_ans, vlm_sp = self._ask_expert(tr, consensus_cls, frame_records)
+            if vlm_yaw is not None:
+                if _axis_angle_diff(vlm_yaw, axis_yaw) <= VLM_AXIS_TOL_RAD:
+                    yaw_g = wrap_angle(axis_yaw if math.cos(vlm_yaw - axis_yaw) >= 0.0 else axis_yaw + math.pi)
+                    yaw_source = "vlm"
+                else:
+                    vlm_conflict = True
             for _o in obs:
                 refined_boxes_g.append(
                     np.array([cx_g, cy_g, cz_g, lock_l, lock_w, lock_h, yaw_g], dtype=np.float64)
@@ -975,6 +1074,24 @@ class NuScenesGlobalTracker:
                     yk = wrap_angle(prev_y + float(np.clip(diff, -max_step, max_step)))
                 raw_yaws[k] = yk
 
+            # Velocity decides the heading of a mover; the VLM only for a slow one, or as a check (sizes mode).
+            is_fast = consensus_cls in RIGID_VEHICLE_CLASSES + TWO_WHEELER_CLASSES and bool(
+                np.any(np.linalg.norm(vel_sm, axis=1) >= MOVING_SPEED_MPS)
+            )
+            if self.vlm_mode == "direction_size" or not is_fast:
+                vlm_yaw, vlm_ans, vlm_sp = self._ask_expert(tr, consensus_cls, frame_records)
+                if vlm_yaw is not None:
+                    mean_yaw = math.atan2(float(np.mean(np.sin(raw_yaws))), float(np.mean(np.cos(raw_yaws))))
+                    if _axis_angle_diff(vlm_yaw, mean_yaw) > VLM_AXIS_TOL_RAD:
+                        vlm_conflict = True
+                    elif is_fast:
+                        vlm_conflict = math.cos(mean_yaw - vlm_yaw) < 0.0
+                        vlm_agrees = not vlm_conflict
+                    else:
+                        if math.cos(mean_yaw - vlm_yaw) < 0.0:
+                            raw_yaws = np.asarray([wrap_angle(float(y) + math.pi) for y in raw_yaws])
+                        yaw_source = "vlm"
+
             # Mild temporal circular smoothing across neighbors
             sm_yaws = raw_yaws.copy()
             for k in range(len(obs)):
@@ -992,6 +1109,14 @@ class NuScenesGlobalTracker:
                     )
                 )
 
+        # The view names the hidden side only when the VLM heading matches the box axis.
+        if self.vlm_mode == "direction_size" and vlm_ans is not None and (yaw_source == "vlm" or vlm_agrees):
+            lock_l, lock_w = vlm_hidden_size(consensus_cls, vlm_ans.view, (lock_l, lock_w), vlm_ans.lwh)
+            # One sensor position (the frame asked) for the whole track: per frame, the grown side would flip
+            # once the ego passes the object and the box would jump.
+            sensor_xy = _sensor_xy(frame_records[vlm_sp][1])
+            refined_boxes_g = [grow_away_from_sensor(b_g, (lock_l, lock_w), sensor_xy) for b_g in refined_boxes_g]
+
         for o, b_g in zip(obs, refined_boxes_g):
             cand_updated = FrameCandidate3D(
                 cls_type=consensus_cls,
@@ -1001,11 +1126,12 @@ class NuScenesGlobalTracker:
                 reproj_iou=o.cand.reproj_iou,
                 num_pts=o.cand.num_pts,
                 valid_kpts=o.cand.valid_kpts,
-                yaw_source=o.cand.yaw_source,
-                flag_color=o.cand.flag_color,
+                yaw_source=yaw_source or o.cand.yaw_source,
+                flag_color="YELLOW" if vlm_conflict else o.cand.flag_color,
                 branch_attr="B_pose_guided" if consensus_cls in VRU_BRANCH_CLASSES else "A_vehicle_lshape",
                 camera=o.cand.camera,
                 is_monocular=o.cand.is_monocular,
+                vlm_view=vlm_ans.view if vlm_ans is not None else "",
             )
             tr.refined_by_seqpos[o.seq_pos] = (b_g, cand_updated, False)
 
@@ -1044,6 +1170,7 @@ class NuScenesGlobalTracker:
                             ),
                             camera=obs[k].cand.camera,
                             is_monocular=False,
+                            vlm_view=vlm_ans.view if vlm_ans is not None else "",
                         )
                         tr.refined_by_seqpos[sp] = (b_mid, interp_cand, True)
 
@@ -1126,6 +1253,7 @@ class NuScenesGlobalTracker:
                     branch_attr=base_cand.branch_attr,
                     camera=base_cand.camera,
                     is_monocular=base_cand.is_monocular,
+                    vlm_view=base_cand.vlm_view,
                 )
                 per_frame_items[sp].append((cand_frame, tr.track_id, is_occluded_interp, hits))
 
@@ -1165,6 +1293,12 @@ class NuScenesGlobalTracker:
                             "lqs_score": f"{float(cand.fused_conf):.2f}",
                             "branch": cand.branch_attr,
                             "camera": cand.camera,
+                            # Only with the VLM on: tasks made before it have no such attributes.
+                            **(
+                                {"yaw_source": cand.yaw_source, "vlm_view": cand.vlm_view}
+                                if self.vlm_mode != "off"
+                                else {}
+                            ),
                         },
                         num_pts=int(cand.num_pts),
                         fit_quality=(

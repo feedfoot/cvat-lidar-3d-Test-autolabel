@@ -7,12 +7,17 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
+
+from app.core.exceptions import ConfigurationError
+from app.modules.lidar_3d.nuscenes_pipeline import NuScenesFrustumPipeline, NuScenesPipelineConfig
 
 from app.modules.lidar_3d.nuscenes_profile import NuScenesCameraCalib
 from app.modules.lidar_3d.virtual_expert import (
     VirtualExpert,
+    make_expert,
     request_key,
     yaw_from_view,
 )
@@ -127,6 +132,36 @@ class VirtualExpertTests(unittest.TestCase):
         a = request_key("s", "CAM_FRONT", [10.2, 20.4, 30.0, 40.0], "car", "m", "low")
         self.assertEqual(a, request_key("s", "CAM_FRONT", [9.9, 19.6, 30.3, 39.8], "car", "m", "low"))
         self.assertNotEqual(a, request_key("s", "CAM_FRONT", [10.2, 20.4, 30.0, 40.0], "truck", "m", "low"))
+
+
+class _DeniedModels:
+    def get(self, model):
+        raise PermissionError("403 for key=secret-value-123")
+
+
+class PreflightTests(unittest.TestCase):
+    def test_off_needs_nothing_and_bad_modes_fail(self) -> None:
+        self.assertIsNone(make_expert("off", "live", _image))
+        with self.assertRaises(ConfigurationError):
+            make_expert("on", "live", _image)
+        with self.assertRaises(ConfigurationError):
+            make_expert("direction", "dry", _image)
+
+    def test_live_without_key_or_access_fails_before_any_frame(self) -> None:
+        with mock.patch("app.modules.lidar_3d.virtual_expert.api_key", side_effect=ConfigurationError("no key")):
+            with self.assertRaisesRegex(ConfigurationError, "no key"):
+                make_expert("direction", "live", _image)
+        denied = SimpleNamespace(models=_DeniedModels())
+        with mock.patch("app.modules.lidar_3d.virtual_expert.api_key", return_value="k"),                 mock.patch("google.genai.Client", return_value=denied):
+            with self.assertRaises(ConfigurationError) as ctx:
+                make_expert("direction", "live", _image)
+        self.assertNotIn("secret-value-123", str(ctx.exception))
+
+    def test_cache_only_needs_no_client_and_pipeline_needs_an_expert(self) -> None:
+        cache = Path(tempfile.mkdtemp()) / "c.jsonl"
+        self.assertEqual(make_expert("direction", "cache_only", _image, cache_path=cache).mode, "cache_only")
+        with self.assertRaises(ConfigurationError):
+            NuScenesFrustumPipeline(".", config=NuScenesPipelineConfig(vlm_mode="direction"))
 
 
 if __name__ == "__main__":

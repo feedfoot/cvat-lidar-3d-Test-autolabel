@@ -37,6 +37,7 @@ from scripts.vlm_probe_gt import (
     stage_probe,
     view_label,
 )
+from app.core.exceptions import ConfigurationError
 from app.modules.lidar_3d.virtual_expert import PROMPT_VERSION, crop_window
 
 
@@ -260,7 +261,7 @@ class ApiKeyTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch("scripts.vlm_probe_gt.api_key", lambda: api_key(tmp / ".env")):
-            with self.assertRaises(SystemExit) as ctx:
+            with self.assertRaises(ConfigurationError) as ctx:
                 stage_probe(tmp, 1, ["gemini-3.8-flash"], None)
         self.assertIn(API_KEY_ENV, str(ctx.exception))
 
@@ -270,7 +271,7 @@ class ApiKeyTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(api_key(tmp / ".env"), "secret-value-123")
-            with self.assertRaises(SystemExit) as ctx:
+            with self.assertRaises(ConfigurationError) as ctx:
                 api_key(tmp / "missing.env")
         self.assertNotIn("secret-value-123", str(ctx.exception))
 
