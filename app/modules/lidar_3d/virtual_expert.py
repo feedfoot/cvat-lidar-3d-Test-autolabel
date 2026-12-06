@@ -311,12 +311,13 @@ class VirtualExpert:
     - ``live``: a cache miss calls the API (one retry); an API error twice gives no answer and is not cached.
     - ``collect``: a cache miss is queued in ``pending`` for the Batch API and gives no answer.
     - ``cache_only``: a cache miss gives no answer.
+    With ``need_size``, a cached view-only answer counts as a miss in ``live`` and ``collect``.
     ``stats`` counts every outcome, so a run reports how many objects were really asked.
     """
 
     def __init__(self, client: Any, image_loader: ImageLoader, *, mode: str = "live",
-                 cache_path: Path = PIPELINE_CACHE_PATH, model: str = VLM_MODEL, thinking: str = VLM_THINKING
-                 ) -> None:
+                 cache_path: Path = PIPELINE_CACHE_PATH, model: str = VLM_MODEL, thinking: str = VLM_THINKING,
+                 need_size: bool = False) -> None:
         if mode not in EXPERT_MODES:
             raise ValueError(f"Unknown virtual expert mode {mode!r}; choose from {EXPERT_MODES}")
         if model not in PRICES or thinking not in THINKING_LEVELS[model]:
@@ -325,6 +326,7 @@ class VirtualExpert:
             raise ValueError("Virtual expert in live mode needs a Gemini client")
         self.client, self.image_loader, self.mode = client, image_loader, mode
         self.cache_path, self.model, self.thinking = cache_path, model, thinking
+        self.need_size = need_size
         self.cache = load_cache(cache_path)
         self.pending: Dict[str, Dict[str, Any]] = {}
         self.stats: Dict[str, int] = {}
@@ -365,6 +367,9 @@ class VirtualExpert:
             return None, "not in camera"
         key = request_key(sample_token, cam.name, b, category, self.model, self.thinking)
         record = self.cache.get(key)
+        if (self.need_size and self.mode != "cache_only" and record is not None
+                and "answer" in record and record["answer"]["dimensions"] is None):
+            record = None  # view-only: ask again for the size
         if record is not None:
             self._count("cache_hit")
         elif self.mode == "cache_only":
@@ -421,4 +426,5 @@ def make_expert(vlm_mode: str, expert_mode: str, image_loader: ImageLoader, *, c
             raise ConfigurationError(
                 f"Gemini API not reachable for {VLM_MODEL} ({type(exc).__name__}, code {getattr(exc, 'code', '?')})"
             ) from None
-    return VirtualExpert(client, image_loader, mode=expert_mode, cache_path=cache_path)
+    return VirtualExpert(client, image_loader, mode=expert_mode, cache_path=cache_path,
+                         need_size=vlm_mode == "direction_size")

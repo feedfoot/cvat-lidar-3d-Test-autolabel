@@ -17,6 +17,8 @@ from app.modules.lidar_3d.nuscenes_pipeline import NuScenesFrustumPipeline, NuSc
 from app.modules.lidar_3d.nuscenes_profile import NuScenesCameraCalib
 from app.modules.lidar_3d.virtual_expert import (
     VirtualExpert,
+    append_cache,
+    load_cache,
     make_expert,
     request_key,
     yaw_from_view,
@@ -90,6 +92,17 @@ class VirtualExpertTests(unittest.TestCase):
         self.assertEqual(ans2, ans)
         self.assertEqual(len(client.calls), 1)
         self.assertEqual(again.stats, {"cache_hit": 1, "answered": 1})
+
+    def test_view_only_answer_is_queued_again_only_when_the_size_is_needed(self) -> None:
+        self._expert(_FakeClient(_interaction())).ask("s0", CAM, CAR_AHEAD, "car")
+        rec = next(iter(load_cache(self.cache).values()))
+        append_cache(self.cache, {**rec, "answer": {"view_direction": "rear", "dimensions": None}})
+        for vlm_mode, expert_mode, queued in (("direction_size", "collect", 1), ("direction", "collect", 0),
+                                              ("direction_size", "cache_only", 0)):
+            expert = make_expert(vlm_mode, expert_mode, _image, cache_path=self.cache)
+            ans, _ = expert.ask("s0", CAM, CAR_AHEAD, "car")
+            self.assertEqual(len(expert.pending), queued, (vlm_mode, expert_mode))
+            self.assertEqual(ans is None, bool(queued))
 
     def test_classes_that_failed_g1_and_boxes_out_of_view_are_not_asked(self) -> None:
         client = _FakeClient(_interaction())
