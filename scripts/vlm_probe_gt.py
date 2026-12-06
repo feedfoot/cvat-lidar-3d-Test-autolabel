@@ -372,6 +372,60 @@ def size_error(lwh: Sequence[float], gt_lwh: Sequence[float]) -> float:
     return sum(abs(float(a) - float(g)) / float(g) for a, g in zip(lwh, gt_lwh)) / 3
 
 
+def aligned_ase(lwh: Sequence[float], gt_lwh: Sequence[float]) -> float:
+    """nuScenes ASE: 1 - IoU of the two boxes with centres and headings aligned."""
+    inter = float(np.prod(np.minimum(lwh, gt_lwh)))
+    return 1.0 - inter / (float(np.prod(lwh)) + float(np.prod(gt_lwh)) - inter)
+
+
+def _record_parts(r: Dict[str, Any]) -> Tuple[Tuple[str, str, str], str, str, str]:
+    sample, camera, instance, variant, _version, model, thinking = r["key"].split("|")
+    return (sample, camera, instance), variant, model, thinking
+
+
+def breakdown(objects: List[Dict[str, Any]], records: List[Dict[str, Any]], field: str) -> Dict[str, Any]:
+    """Head/tail correct per (model, thinking, variant, gate group, value of ``field``) and over all groups
+    (group 'all'). ``field``: 'dist' (distance bin) or 'night'."""
+    by_obj = {(o["sample_token"], o["camera"], o["instance_token"]): o for o in objects}
+    label = {"dist": lambda o: ("<20m", "20-40m", ">40m")[o["dist_bin"]],
+             "night": lambda o: "night" if o["night"] else "day"}[field]
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in records:
+        obj_key, variant, model, thinking = _record_parts(r)
+        obj = by_obj.get(obj_key)
+        if obj is None:
+            continue
+        ok = "answer" in r and bool(head_tail_ok(r["answer"]["view_direction"], obj["phi"], obj["box"][6]))
+        for group in (GATE_GROUP[obj["group"]], "all"):
+            c = out.setdefault(f"{model}|{thinking}|{variant}|{group}|{label(obj)}", {"n": 0, "correct": 0})
+            c["n"] += 1
+            c["correct"] += ok
+    for c in out.values():
+        c["rate"] = round(c["correct"] / c["n"], 4)
+    return dict(sorted(out.items()))
+
+
+def usage_report(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Per (model, thinking): calls, mean seconds and tokens per call, $ per call and in total."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in records:
+        _obj, _variant, model, thinking = _record_parts(r)
+        c = out.setdefault(f"{model}|{thinking}", {"calls": 0, "seconds": 0.0, "input_tokens": 0, "output_tokens": 0,
+                                                     "thought_tokens": 0, "usd": 0.0})
+        c["calls"] += 1
+        c["seconds"] += r.get("seconds", 0.0)
+        for k in ("input_tokens", "output_tokens", "thought_tokens"):
+            c[k] += r["usage"][k]
+        c["usd"] += cost_usd(model, r["usage"])
+    for c in out.values():
+        n = c["calls"]
+        c.update({"seconds_per_call": round(c.pop("seconds") / n, 2), "usd_per_call": round(c["usd"] / n, 5),
+                  "usd": round(c["usd"], 3)})
+        for k in ("input_tokens", "output_tokens", "thought_tokens"):
+            c[f"{k}_per_call"] = round(c.pop(k) / n)
+    return dict(sorted(out.items()))
+
+
 def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Per (model, variant, gate group): answers, head/tail correct ('unknown' and errors count as wrong), G1 pass,
     and the mean size error of the VLM next to the class prior's."""
@@ -383,7 +437,8 @@ def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]
         if obj is None:
             continue
         c = cells.setdefault((model, thinking, variant, GATE_GROUP[obj["group"]]),
-                             {"n": 0, "correct": 0, "unknown": 0, "errors": 0, "size_vlm": [], "size_prior": []})
+                             {"n": 0, "correct": 0, "unknown": 0, "errors": 0, "size_vlm": [], "size_prior": [],
+                              "ase_vlm": [], "ase_prior": []})
         c["n"] += 1
         if "answer" not in r:
             c["errors"] += 1
@@ -395,6 +450,8 @@ def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]
         gt_lwh = obj["box"][3:6]
         c["size_vlm"].append(size_error((dims["length"], dims["width"], dims["height"]), gt_lwh))
         c["size_prior"].append(size_error(_PRIORS[obj["category"]], gt_lwh))
+        c["ase_vlm"].append(aligned_ase((dims["length"], dims["width"], dims["height"]), gt_lwh))
+        c["ase_prior"].append(aligned_ase(_PRIORS[obj["category"]], gt_lwh))
     group_size: Dict[str, int] = {}
     for o in objects:
         group_size[GATE_GROUP[o["group"]]] = group_size.get(GATE_GROUP[o["group"]], 0) + 1
@@ -408,6 +465,8 @@ def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]
             "complete": complete, "g1_pass": complete and rate >= G1_THRESHOLDS[group],
             "size_err_vlm": round(float(np.mean(c["size_vlm"])), 4) if c["size_vlm"] else None,
             "size_err_prior": round(float(np.mean(c["size_prior"])), 4) if c["size_prior"] else None,
+            "ase_vlm": round(float(np.mean(c["ase_vlm"])), 4) if c["ase_vlm"] else None,
+            "ase_prior": round(float(np.mean(c["ase_prior"])), 4) if c["ase_prior"] else None,
         }
     return out
 
@@ -494,15 +553,24 @@ def stage_report(out_dir: Path, cache_path: Path = CACHE_PATH) -> None:
     objects = json.loads((out_dir / "sample.json").read_text(encoding="utf-8"))
     records = [r for r in load_cache(cache_path).values() if r["key"].split("|")[4] == PROMPT_VERSION]
     report = head_tail_report(objects, records)
-    (out_dir / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    full = {"by_group": report, "by_dist": breakdown(objects, records, "dist"),
+            "by_night": breakdown(objects, records, "night"), "usage": usage_report(records),
+            "cheapest_passing": cheapest_passing(report)}
+    (out_dir / "report.json").write_text(json.dumps(full, indent=1), encoding="utf-8")
     print(f"[report] head/tail correct ('unknown' and errors count as wrong), prompt {PROMPT_VERSION}")
     print(f"  {'model':<22} {'think':<7} {'variant':<5} {'group':<12} {'n':>4} {'correct':>8} {'unk':>4} {'G1':>9}"
-          f" {'size err VLM':>13} {'prior':>6}")
+          f" {'size err VLM':>13} {'prior':>6} {'ASE VLM':>8} {'prior':>6}")
     for c in report.values():
         verdict = ("pass" if c["g1_pass"] else "fail") if c["complete"] else "part"
         gate = f"{verdict} {G1_THRESHOLDS[c['group']]:.0%}"
         print(f"  {c['model']:<22} {c['thinking']:<7} {c['variant']:<5} {c['group']:<12} {c['n']:4d} {c['rate']:8.1%} {c['unknown']:4d}"
-              f" {gate:>9} {c['size_err_vlm'] or 0:13.1%} {c['size_err_prior'] or 0:6.1%}")
+              f" {gate:>9} {c['size_err_vlm'] or 0:13.1%} {c['size_err_prior'] or 0:6.1%}"
+              f" {c['ase_vlm'] or 0:8.3f} {c['ase_prior'] or 0:6.3f}")
+    for key, u in full["usage"].items():
+        print(f"  {key:<30} {u['calls']:5d} calls {u['seconds_per_call']:5.1f} s tokens in/out/thinking "
+              f"{u['input_tokens_per_call']}/{u['output_tokens_per_call']}/{u['thought_tokens_per_call']} "
+              f"${u['usd_per_call']:.5f}/call ${u['usd']:.3f} total")
+    print(f"  breakdowns by distance and day/night: {out_dir / 'report.json'}")
     for group, pick in cheapest_passing(report).items():
         print(f"  cheapest passing G1 for {group}: {' / '.join(pick) if pick else 'none'}")
 

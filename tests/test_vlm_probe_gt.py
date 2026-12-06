@@ -17,6 +17,8 @@ import numpy as np
 from scripts.vlm_probe_gt import (
     API_KEY_ENV,
     VARIANTS,
+    aligned_ase,
+    breakdown,
     api_key,
     box_2d,
     cache_key,
@@ -216,6 +218,10 @@ class ProbeTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_aligned_ase(self) -> None:
+        self.assertEqual(aligned_ase((4, 2, 1), (4, 2, 1)), 0.0)
+        self.assertAlmostEqual(aligned_ase((2, 2, 1), (4, 2, 1)), 0.5)
+
     def test_head_tail_is_right_within_90_degrees_and_unknown_is_none(self) -> None:
         self.assertTrue(head_tail_ok("rear", 0.0, 0.3))
         self.assertTrue(head_tail_ok("left_side", 0.0, math.pi / 2 + 0.6))
@@ -241,6 +247,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(flash["size_err_vlm"], 0.0)
         self.assertEqual(cheapest_passing(report)["car"], ("gemini-3.8-flash", "low", "crop"))
         self.assertIsNone(cheapest_passing(report)["pedestrian"])
+        self.assertEqual(flash["ase_vlm"], 0.0)
+        by_dist = breakdown([dict(o, dist_bin=0, night=False) for o in objects], records, "dist")
+        self.assertEqual(by_dist["gemini-3.8-flash|low|crop|all|<20m"], {"n": 10, "correct": 9, "rate": 0.9})
         partial = head_tail_report(objects, records[:5])["gemini-3.8-flash|low|crop|car"]
         self.assertEqual((partial["rate"], partial["complete"], partial["g1_pass"]), (1.0, False, False))
 
