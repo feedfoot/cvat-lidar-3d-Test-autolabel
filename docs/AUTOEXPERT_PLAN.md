@@ -114,6 +114,8 @@ Sáu vai trò hay được kể cho VLM thật ra là ba việc trong AutoExpert
 
 **G2:** trên tập cổng, so với mốc ở 0.7: tỷ lệ lật của xe đỗ còn ≤ một nửa mốc; tỷ lệ lật VRU không cao hơn mốc (val: 16,7%). VLM không dùng cho người đi bộ và xe 2 bánh vì trượt G1, nên tiêu chí VRU đổi từ "≤ 80% mốc" thành "không kém hơn mốc" (user quyết 06/12/2026); tỷ lệ hộp dùng được ngay tăng; mAP ≥ mốc − 0,005. `direction_size` (áp cho xe con và xe tải/buýt, user quyết 06/12/2026) chỉ bật nếu mASE thấp hơn `direction` (bài báo: VLM giúp kích thước rất ít, mASE 0,538 → 0,535). Đạt thì `vlm_mode` mặc định bật và làm 2.8; không đạt thì để tắt và ghi lý do.
 
+Kết quả G2 (07/12/2026, val 150 cảnh, `direction`, trả lời VLM lấy từ cache): **đạt**. Lật xe đỗ 27,9% → 7,1%; lật VRU 16,7% → 16,7%; hộp dùng được ngay 6,1% → 7,0%; mAP 0,1945 → 0,1945; mAOE 1,074 → 0,910. `direction_size` để tắt: câu trả lời kích thước của lần chạy Batch trên val sai định dạng, nên chưa so được mASE trên val.
+
 ## GĐ3 — GroundingDINO tinh chỉnh + 18 class (5 ngày)
 
 | # | Việc | Chi tiết | File / khu vực | Xong khi |
