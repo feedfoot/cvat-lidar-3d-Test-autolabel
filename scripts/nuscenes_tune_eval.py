@@ -689,7 +689,7 @@ def stage_eval(
             print(_baseline_row("authors -> 10 cls", author["det_10"], author["ready_10"]))
 
         full_path = out_dir / f"tuned_{tag}.json"
-        if suffix and full_path.is_file():
+        if vru_heading_mode != "full" and full_path.is_file():
             full = json.loads(full_path.read_text(encoding="utf-8"))
             print(f"180-deg flips, pedestrian + 2-wheelers [{tag}]:")
             print(f"  full       : {_flip_line(full.get('flip_vru', {}))}")

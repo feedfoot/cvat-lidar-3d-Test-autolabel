@@ -1,0 +1,150 @@
+"""Gemini Batch API for the virtual expert: send the requests a ``collect`` run queued, write answers to the cache.
+
+The Batch API only takes ``generateContent`` requests (docs, 06/12/2026), while the expert calls the
+Interactions API. Each queued request is converted part by part (same image, prompt, JSON schema, thinking
+level), and the response is turned back into what ``parse_response`` reads, so one parser and one cache serve
+both paths. Records carry ``"via": "batch"`` (Batch is billed at half price).
+
+Flow: ``nuscenes_tune_eval.py --expert-mode collect`` -> ``submit`` -> (up to 24 h) -> ``fetch`` -> rerun the
+eval with ``--expert-mode cache_only``.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, Iterable, List
+
+from app.modules.lidar_3d.virtual_expert import append_cache, load_cache, parse_response
+
+# Docs: inline requests must total under 20 MB per batch; keep a margin for the JSON around the images.
+MAX_INLINE_BYTES = 15_000_000
+DONE_STATES = ("JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED")
+
+
+def to_inlined_request(key: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    """generateContent form of one ``request_params`` dict, tagged with the cache key."""
+    parts = []
+    for item in params["input"]:
+        if item["type"] == "image":
+            parts.append({"inline_data": {"mime_type": item["mime_type"], "data": base64.standard_b64decode(item["data"])}})
+        elif item["type"] == "text":
+            parts.append({"text": item["text"]})
+        else:
+            raise ValueError(f"Request {key}: input type {item['type']!r} has no batch form")
+    return {
+        "contents": [{"role": "user", "parts": parts}],
+        "config": {
+            "response_mime_type": params["response_format"]["mime_type"],
+            "response_json_schema": params["response_format"]["schema"],
+            "thinking_config": {"thinking_level": params["generation_config"]["thinking_level"].upper()},
+        },
+        "metadata": {"key": key},
+    }
+
+
+def chunks(pending: Dict[str, Dict[str, Any]], max_bytes: int = MAX_INLINE_BYTES) -> List[List[str]]:
+    """Request keys grouped so each batch's inline payload stays under ``max_bytes``."""
+    out: List[List[str]] = [[]]
+    size = 0
+    for key, params in pending.items():
+        n = len(json.dumps(params))
+        if out[-1] and size + n > max_bytes:
+            out.append([])
+            size = 0
+        out[-1].append(key)
+        size += n
+    return [c for c in out if c]
+
+
+def load_pending(path: Path) -> Dict[str, Dict[str, Any]]:
+    with path.open(encoding="utf-8") as f:
+        return {rec["key"]: rec["params"] for rec in (json.loads(line) for line in f if line.strip())}
+
+
+def submit(client: Any, pending: Dict[str, Dict[str, Any]], state_path: Path, cache_path: Path) -> List[str]:
+    """Create one batch job per chunk of uncached requests; job names and their keys go to ``state_path``."""
+    cached = load_cache(cache_path)
+    todo = {k: p for k, p in pending.items() if k not in cached}
+    models = {p["model"] for p in todo.values()}
+    if len(models) > 1:
+        raise ValueError(f"Pending requests mix models {sorted(models)}; one model per batch")
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {"jobs": []}
+    in_flight = {k for job in state["jobs"] if job.get("fetched") is None for k in job["keys"]}
+    todo = {k: p for k, p in todo.items() if k not in in_flight}
+    names: List[str] = []
+    for keys in chunks(todo):
+        model = todo[keys[0]]["model"]
+        job = client.batches.create(
+            model=model,
+            src=[to_inlined_request(k, todo[k]) for k in keys],
+            config={"display_name": f"vlm-expert-{len(state['jobs']) + 1}"},
+        )
+        state["jobs"].append({"name": job.name, "model": model, "keys": keys, "fetched": None,
+                              "created": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        names.append(job.name)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")  # after each job: nothing lost on a crash
+    return names
+
+
+def _as_interaction(response: Any) -> SimpleNamespace:
+    """A generateContent response in the shape ``parse_response`` reads (status, output_text, usage)."""
+    cands = getattr(response, "candidates", None) or []
+    finish = getattr(cands[0], "finish_reason", None) if cands else None
+    finish = getattr(finish, "name", finish)
+    u = getattr(response, "usage_metadata", None)
+    return SimpleNamespace(
+        status="completed" if finish == "STOP" else f"finish_reason={finish}",
+        output_text=getattr(response, "text", None) if cands else None,
+        errors=getattr(response, "prompt_feedback", None),
+        usage=SimpleNamespace(
+            total_input_tokens=getattr(u, "prompt_token_count", 0),
+            total_output_tokens=getattr(u, "candidates_token_count", 0),
+            total_thought_tokens=getattr(u, "thoughts_token_count", 0),
+        ),
+    )
+
+
+def _records(job: Dict[str, Any], responses: Iterable[Any], thinking_of: Dict[str, str]) -> List[Dict[str, Any]]:
+    responses = list(responses)
+    if len(responses) != len(job["keys"]):
+        raise ValueError(f"Batch {job['name']}: {len(responses)} responses for {len(job['keys'])} requests")
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    out = []
+    for pos, item in enumerate(responses):
+        meta = getattr(item, "metadata", None) or {}
+        key = meta.get("key") or job["keys"][pos]  # metadata is echoed back; position is the fallback
+        if key not in thinking_of:
+            raise ValueError(f"Batch {job['name']}: response for unknown key {key!r}")
+        err = getattr(item, "error", None)
+        result = ({"error_type": "batch_error", "error": str(err)} if err is not None
+                  else parse_response(_as_interaction(item.response)))
+        out.append({"key": key, "model": job["model"], "thinking_level": thinking_of[key], "at": at,
+                    "via": "batch", **result})
+    return out
+
+
+def fetch(client: Any, state_path: Path, cache_path: Path, pending: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    """Write the answers of finished jobs to the cache; count jobs by state."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    thinking_of = {k: p["generation_config"]["thinking_level"] for k, p in pending.items()}
+    counts: Dict[str, int] = {}
+    for job in state["jobs"]:
+        if job.get("fetched"):
+            counts["fetched_before"] = counts.get("fetched_before", 0) + 1
+            continue
+        remote = client.batches.get(name=job["name"])
+        st = getattr(remote.state, "name", str(remote.state))
+        counts[st] = counts.get(st, 0) + 1
+        if st not in DONE_STATES:
+            continue
+        if st == "JOB_STATE_SUCCEEDED":
+            for rec in _records(job, remote.dest.inlined_responses, thinking_of):
+                append_cache(cache_path, rec)
+        job["fetched"] = st
+        state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    return counts
