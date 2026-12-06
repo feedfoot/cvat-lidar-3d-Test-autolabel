@@ -378,11 +378,11 @@ def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]
     by_obj = {(o["sample_token"], o["camera"], o["instance_token"]): o for o in objects}
     cells: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for r in records:
-        sample, camera, instance, variant, _version, model, _thinking = r["key"].split("|")
+        sample, camera, instance, variant, _version, model, thinking = r["key"].split("|")
         obj = by_obj.get((sample, camera, instance))
         if obj is None:
             continue
-        c = cells.setdefault((model, variant, GATE_GROUP[obj["group"]]),
+        c = cells.setdefault((model, thinking, variant, GATE_GROUP[obj["group"]]),
                              {"n": 0, "correct": 0, "unknown": 0, "errors": 0, "size_vlm": [], "size_prior": []})
         c["n"] += 1
         if "answer" not in r:
@@ -399,11 +399,11 @@ def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]
     for o in objects:
         group_size[GATE_GROUP[o["group"]]] = group_size.get(GATE_GROUP[o["group"]], 0) + 1
     out: Dict[str, Any] = {}
-    for (model, variant, group), c in sorted(cells.items()):
+    for (model, thinking, variant, group), c in sorted(cells.items()):
         rate = c["correct"] / c["n"]
         complete = c["n"] == group_size[group]
-        out[f"{model}|{variant}|{group}"] = {
-            "model": model, "variant": variant, "group": group, "n": c["n"], "correct": c["correct"],
+        out[f"{model}|{thinking}|{variant}|{group}"] = {
+            "model": model, "thinking": thinking, "variant": variant, "group": group, "n": c["n"], "correct": c["correct"],
             "unknown": c["unknown"], "errors": c["errors"], "rate": round(rate, 4),
             "complete": complete, "g1_pass": complete and rate >= G1_THRESHOLDS[group],
             "size_err_vlm": round(float(np.mean(c["size_vlm"])), 4) if c["size_vlm"] else None,
@@ -412,14 +412,16 @@ def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]
     return out
 
 
-def cheapest_passing(report: Dict[str, Any]) -> Dict[str, Optional[Tuple[str, str]]]:
-    """Per gate group: the cheapest (model, variant) that passes G1 on the whole group, or None."""
+def cheapest_passing(report: Dict[str, Any]) -> Dict[str, Optional[Tuple[str, str, str]]]:
+    """Per gate group: the cheapest (model, thinking, variant) that passes G1 on the whole group, or None.
+    Thinking levels of one model are ordered as in THINKING_LEVELS (lower first)."""
     by_price = sorted(PRICES, key=lambda m: PRICES[m])
-    out: Dict[str, Optional[Tuple[str, str]]] = {}
+    out: Dict[str, Optional[Tuple[str, str, str]]] = {}
     for group in G1_THRESHOLDS:
-        passing = [(by_price.index(c["model"]), -c["rate"], c["model"], c["variant"]) for c in report.values()
+        passing = [(by_price.index(c["model"]), THINKING_LEVELS[c["model"]].index(c["thinking"]), -c["rate"],
+                    c["model"], c["thinking"], c["variant"]) for c in report.values()
                    if c["group"] == group and c["g1_pass"] and c["model"] in PRICES]
-        out[group] = (min(passing)[2], min(passing)[3]) if passing else None
+        out[group] = min(passing)[3:] if passing else None
     return out
 
 
@@ -462,13 +464,16 @@ def stage_images(ds: NuScenesMini, out_dir: Path) -> None:
 
 
 def stage_probe(out_dir: Path, limit: Optional[int], models: Sequence[str], thinking: Optional[str],
-                client: Any = None) -> None:
+                client: Any = None, groups: Optional[Sequence[str]] = None) -> None:
     unknown = [m for m in models if m not in PRICES]
     if unknown:
         raise SystemExit(f"Unknown model(s) {unknown}; choose from {sorted(PRICES)}")
     bad_level = [m for m in models if thinking is not None and thinking not in THINKING_LEVELS[m]]
     if bad_level:
         raise SystemExit(f"thinking_level {thinking!r} is not allowed for {bad_level}; see THINKING_LEVELS")
+    bad_groups = sorted(set(groups or ()) - set(GROUPS))
+    if bad_groups:
+        raise SystemExit(f"Unknown group(s) {bad_groups}; choose from {list(GROUPS)}")
     objects = json.loads((out_dir / "sample.json").read_text(encoding="utf-8"))
     if not objects or "camera" not in objects[0]:
         raise ValueError(f"{out_dir / 'sample.json'} has no imaged objects: run --stage sample and --stage images first")
@@ -477,8 +482,9 @@ def stage_probe(out_dir: Path, limit: Optional[int], models: Sequence[str], thin
         from google import genai  # only this stage needs the SDK
 
         client = genai.Client(api_key=key)
-    picked = objects if limit is None else random.Random(SEED).sample(objects, min(limit, len(objects)))
-    n_all = len(objects) * len(VARIANTS)
+    pool = [o for o in objects if groups is None or o["group"] in groups]
+    picked = pool if limit is None else random.Random(SEED).sample(pool, min(limit, len(pool)))
+    n_all = len(pool) * len(VARIANTS)
     for model in models:
         records = probe(client, picked, out_dir / "images", model, thinking or MIN_THINKING[model])
         print(summarize(model, records, n_all))
@@ -490,15 +496,15 @@ def stage_report(out_dir: Path, cache_path: Path = CACHE_PATH) -> None:
     report = head_tail_report(objects, records)
     (out_dir / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(f"[report] head/tail correct ('unknown' and errors count as wrong), prompt {PROMPT_VERSION}")
-    print(f"  {'model':<22} {'variant':<5} {'group':<12} {'n':>4} {'correct':>8} {'unk':>4} {'G1':>9}"
+    print(f"  {'model':<22} {'think':<7} {'variant':<5} {'group':<12} {'n':>4} {'correct':>8} {'unk':>4} {'G1':>9}"
           f" {'size err VLM':>13} {'prior':>6}")
     for c in report.values():
         verdict = ("pass" if c["g1_pass"] else "fail") if c["complete"] else "part"
         gate = f"{verdict} {G1_THRESHOLDS[c['group']]:.0%}"
-        print(f"  {c['model']:<22} {c['variant']:<5} {c['group']:<12} {c['n']:4d} {c['rate']:8.1%} {c['unknown']:4d}"
+        print(f"  {c['model']:<22} {c['thinking']:<7} {c['variant']:<5} {c['group']:<12} {c['n']:4d} {c['rate']:8.1%} {c['unknown']:4d}"
               f" {gate:>9} {c['size_err_vlm'] or 0:13.1%} {c['size_err_prior'] or 0:6.1%}")
     for group, pick in cheapest_passing(report).items():
-        print(f"  cheapest passing G1 for {group}: {pick[0] + ' (' + pick[1] + ')' if pick else 'none'}")
+        print(f"  cheapest passing G1 for {group}: {' / '.join(pick) if pick else 'none'}")
 
 
 def main() -> int:
@@ -509,10 +515,11 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
     parser.add_argument("--limit", type=int, default=None, help="probe: only this many objects (seeded)")
     parser.add_argument("--model", nargs="+", default=list(PRICES), help=f"probe: one or more of {', '.join(PRICES)}")
+    parser.add_argument("--groups", nargs="+", default=None, help=f"probe: only these groups ({', '.join(GROUPS)})")
     parser.add_argument("--thinking", default=None, help="probe: thinking_level (default: the model's lowest)")
     args = parser.parse_args()
     if args.stage == "probe":
-        stage_probe(args.out_dir, args.limit, args.model, args.thinking)
+        stage_probe(args.out_dir, args.limit, args.model, args.thinking, groups=args.groups)
         return 0
     if args.stage == "report":
         stage_report(args.out_dir)

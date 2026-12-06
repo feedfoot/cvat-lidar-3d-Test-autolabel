@@ -234,14 +234,14 @@ class ReportTests(unittest.TestCase):
         records += [rec(i, "gemini-3.1-flash-lite", "rear") for i in range(8)]
         records += [rec(8, "gemini-3.1-flash-lite", "front"), rec(9, "gemini-3.1-flash-lite", "", ok=False)]
         report = head_tail_report(objects, records)
-        flash = report["gemini-3.8-flash|crop|car"]
+        flash = report["gemini-3.8-flash|low|crop|car"]
         self.assertEqual((flash["n"], flash["correct"], flash["unknown"], flash["g1_pass"]), (10, 9, 1, True))
-        lite = report["gemini-3.1-flash-lite|crop|car"]
+        lite = report["gemini-3.1-flash-lite|low|crop|car"]
         self.assertEqual((lite["correct"], lite["errors"], lite["g1_pass"]), (8, 1, False))
         self.assertEqual(flash["size_err_vlm"], 0.0)
-        self.assertEqual(cheapest_passing(report)["car"], ("gemini-3.8-flash", "crop"))
+        self.assertEqual(cheapest_passing(report)["car"], ("gemini-3.8-flash", "low", "crop"))
         self.assertIsNone(cheapest_passing(report)["pedestrian"])
-        partial = head_tail_report(objects, records[:5])["gemini-3.8-flash|crop|car"]
+        partial = head_tail_report(objects, records[:5])["gemini-3.8-flash|low|crop|car"]
         self.assertEqual((partial["rate"], partial["complete"], partial["g1_pass"]), (1.0, False, False))
 
 
@@ -270,6 +270,24 @@ class ApiKeyTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             stage_probe(Path("."), 1, ["gemini-3.1-flash-lite", "gemini-4-hydrogen"], "minimal")
         self.assertIn("gemini-4-hydrogen", str(ctx.exception))
+
+    def test_groups_filter_only_sends_those_groups(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        objs = [{"sample_token": f"s{i}", "camera": "C", "instance_token": f"i{i}", "category": "car",
+                 "group": g} for i, g in enumerate(("pedestrian", "parked_car", "two_wheeler"))]
+        (tmp / "sample.json").write_text(json.dumps(objs), encoding="utf-8")
+        (tmp / "images").mkdir()
+        for o in objs:
+            for v in VARIANTS:
+                (tmp / "images" / image_name(o, v)).write_bytes(b"jpeg")
+        client = _FakeClient(_interaction())
+        with mock.patch("scripts.vlm_probe_gt.CACHE_PATH", tmp / "c.jsonl"), \
+                mock.patch("scripts.vlm_probe_gt.probe.__defaults__", (tmp / "c.jsonl",)):
+            stage_probe(tmp, None, ["gemini-3.8-flash"], "high", client=client, groups=["pedestrian", "two_wheeler"])
+        self.assertEqual(len(client.calls), 2 * len(VARIANTS))
+        self.assertTrue(all(c["generation_config"]["thinking_level"] == "high" for c in client.calls))
+        with self.assertRaises(SystemExit):
+            stage_probe(tmp, None, ["gemini-3.8-flash"], None, client=client, groups=["cars"])
 
     def test_unknown_model_stops_with_a_clear_message(self) -> None:
         with self.assertRaises(SystemExit) as ctx:
