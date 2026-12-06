@@ -4,10 +4,14 @@ Stages (run in order; each reads what the previous one wrote under --out-dir):
 
     python scripts/vlm_probe_gt.py --dataroot <nuscenes> --stage sample   # fixed, seeded object sample
     python scripts/vlm_probe_gt.py --dataroot <nuscenes> --stage images   # camera choice, green box, 2 variants
-    python scripts/vlm_probe_gt.py --dataroot <nuscenes> --stage probe --limit 10 --effort high   # paid API
+    python scripts/vlm_probe_gt.py --stage probe --limit 10                                  # paid API, 3 models
+    python scripts/vlm_probe_gt.py --stage probe --model gemini-3.1-flash-lite --thinking low
 
-The probe calls the Claude API: cached in workspaces/vlm_cache/probe.jsonl, so a rerun costs nothing.
-Nothing is sent to the API but nuScenes camera images and the prompt.
+The probe calls the Gemini API (google-genai, Interactions API) one request at a time, with GEMINI_API_KEY from
+the environment or the worktree's .env. Use a key with billing on: on the paid tier Google does not use the
+data to improve its products. Only nuScenes camera images and the prompt are sent to Google, with store=False (not kept for retrieval).
+Answers are cached in workspaces/vlm_cache/probe.jsonl, so a rerun costs nothing; a network or HTTP error
+(429, 5xx, timeout) stops the run without caching, and the next run resumes from there.
 """
 
 from __future__ import annotations
@@ -16,9 +20,11 @@ import argparse
 import base64
 import json
 import math
+import os
 import random
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -33,11 +39,18 @@ from app.modules.lidar_3d.nuscenes_eval import STATIC_SPEED_MPS  # noqa: E402
 from app.modules.lidar_3d.nuscenes_pipeline import _box_corners_3d  # noqa: E402
 from app.modules.lidar_3d.nuscenes_profile import wrap_angle  # noqa: E402
 from app.modules.lidar_3d.qc_rules import _PRIORS  # noqa: E402
-from scripts.vlm_probe_prompt import OUTPUT_SCHEMA, PROMPT_VERSION, build_prompt  # noqa: E402
+from scripts.vlm_probe_prompt import OUTPUT_SCHEMA, PROMPT_VERSION, VIEW_DIRECTIONS, build_prompt  # noqa: E402
 
-MODEL = "claude-opus-5-5"
-# Claude Opus 5.5, USD per 1M tokens (Batches API: half).
-PRICE_IN, PRICE_OUT = 4.0, 20.0
+# USD per 1M tokens (input, output incl. thinking), aistudio.google.com/docs/pricing, read 2026-12-06
+PRICES = {"gemini-4-hydrogen": (1.50, 7.50), "gemini-3.8-flash": (0.75, 3.75), "gemini-3.1-flash-lite": (0.25, 1.50)}
+MIN_THINKING = {"gemini-4-hydrogen": "low", "gemini-3.8-flash": "low", "gemini-3.1-flash-lite": "minimal"}
+# aistudio.google.com/docs/thinking, read 2026-12-06
+THINKING_LEVELS = {
+    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+    "gemini-3.8-flash": ("low", "medium", "high"),
+    "gemini-3.1-flash-lite": ("minimal", "low", "medium", "high"),
+}
+API_KEY_ENV = "GEMINI_API_KEY"
 
 GROUPS = ("parked_car", "moving_car", "pedestrian", "two_wheeler", "truck_bus")
 DIST_BINS: Tuple[Tuple[float, float], ...] = ((0.0, 20.0), (20.0, 40.0), (40.0, math.inf))
@@ -207,8 +220,8 @@ def image_name(obj: Dict[str, Any], variant: str) -> str:
 # ---------------------------------------------------------------- API call and cache
 
 
-def cache_key(obj: Dict[str, Any], variant: str, model: str, effort: str) -> str:
-    return "|".join((obj["sample_token"], obj["camera"], obj["instance_token"], variant, PROMPT_VERSION, model, effort))
+def cache_key(obj: Dict[str, Any], variant: str, model: str, thinking: str) -> str:
+    return "|".join((obj["sample_token"], obj["camera"], obj["instance_token"], variant, PROMPT_VERSION, model, thinking))
 
 
 def load_cache(path: Path) -> Dict[str, Dict[str, Any]]:
@@ -224,65 +237,120 @@ def append_cache(path: Path, record: Dict[str, Any]) -> None:
         f.write(json.dumps(record) + "\n")
 
 
-def request_params(obj: Dict[str, Any], jpeg: bytes, effort: str, model: str = MODEL) -> Dict[str, Any]:
+def request_params(obj: Dict[str, Any], jpeg: bytes, model: str, thinking: str) -> Dict[str, Any]:
+    """Arguments of client.interactions.create. Temperature stays at the model default: the docs do not say 0 is OK."""
     prior = _PRIORS[obj["category"]]
     return {
         "model": model,
-        "max_tokens": 16000,
-        "thinking": {"type": "adaptive"},
-        "output_config": {"effort": effort, "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                             "data": base64.standard_b64encode(jpeg).decode("ascii")}},
-                {"type": "text", "text": build_prompt(obj["category"], prior)},
-            ],
-        }],
+        "input": [
+            {"type": "image", "mime_type": "image/jpeg", "data": base64.standard_b64encode(jpeg).decode("ascii")},
+            {"type": "text", "text": build_prompt(obj["category"], prior)},
+        ],
+        "response_format": {"type": "text", "mime_type": "application/json", "schema": OUTPUT_SCHEMA},
+        "generation_config": {"thinking_level": thinking},
+        "store": False,  # do not keep the request (images) on Google's side for later retrieval
     }
 
 
-def parse_response(message: Any) -> Dict[str, Any]:
-    """Answer, or the reason there is none. Never guesses a missing answer."""
-    usage = {"input_tokens": message.usage.input_tokens, "output_tokens": message.usage.output_tokens}
-    if message.stop_reason != "end_turn":
-        details = getattr(message, "stop_details", None)
-        return {"error": f"stop_reason={message.stop_reason}", "stop_details": str(details) if details else None,
-                "usage": usage}
-    text = next((b.text for b in message.content if b.type == "text"), None)
+def _usage(interaction: Any) -> Dict[str, int]:
+    u = getattr(interaction, "usage", None)
+    get = lambda name: int(getattr(u, name, None) or 0)  # noqa: E731
+    return {"input_tokens": get("total_input_tokens"), "output_tokens": get("total_output_tokens"),
+            "thought_tokens": get("total_thought_tokens")}
+
+
+def validate_answer(answer: Any) -> Optional[Tuple[str, str]]:
+    """(error type, message) if the answer does not follow OUTPUT_SCHEMA, else None."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("dimensions"), dict) or "view_direction" not in answer:
+        return "missing_key", "expected view_direction and dimensions"
+    if answer["view_direction"] not in VIEW_DIRECTIONS:
+        return "bad_view", f"unknown view_direction {answer['view_direction']!r}"
+    dims = answer["dimensions"]
+    for k in ("length", "width", "height"):
+        v = dims.get(k)
+        if k not in dims:
+            return "missing_key", f"dimensions.{k} missing"
+        try:
+            good = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+        except OverflowError:  # a huge integer
+            good = False
+        if not good:
+            return "bad_size", f"dimensions.{k}={v!r} is not a number > 0"
+    return None
+
+
+def parse_response(interaction: Any) -> Dict[str, Any]:
+    """Answer, or the reason there is none, with the raw text. Never guesses a missing answer."""
+    usage = _usage(interaction)
+    text = getattr(interaction, "output_text", None)
+    if interaction.status != "completed":  # blocked, cut by max tokens, failed, ...
+        errors = getattr(interaction, "errors", None)
+        return {"error_type": "status", "error": f"status={interaction.status}",
+                "details": str(errors) if errors else None, "raw": text, "usage": usage}
+    if not text:
+        return {"error_type": "no_text", "error": "completed without output text", "usage": usage}
     try:
-        answer = json.loads(text) if text is not None else None
+        answer = json.loads(text)
     except json.JSONDecodeError as exc:
-        return {"error": f"invalid JSON: {exc}", "raw": text, "usage": usage}
-    if answer is None:
-        return {"error": "no text block", "usage": usage}
+        return {"error_type": "invalid_json", "error": f"invalid JSON: {exc}", "raw": text, "usage": usage}
+    bad = validate_answer(answer)
+    if bad is not None:
+        return {"error_type": bad[0], "error": bad[1], "raw": text, "usage": usage}
     return {"answer": answer, "usage": usage}
 
 
-def cost_usd(usage: Dict[str, int], batch: bool = False) -> float:
-    full = (usage["input_tokens"] * PRICE_IN + usage["output_tokens"] * PRICE_OUT) / 1e6
-    return full / 2 if batch else full
+def cost_usd(model: str, usage: Dict[str, int]) -> float:
+    """Thinking is billed at the output price; total_output_tokens excludes it (docs: output + thinking)."""
+    price_in, price_out = PRICES[model]
+    return (usage["input_tokens"] * price_in + (usage["output_tokens"] + usage["thought_tokens"]) * price_out) / 1e6
 
 
-def probe(client: Any, objects: Iterable[Dict[str, Any]], image_dir: Path, effort: str,
-          cache_path: Path = CACHE_PATH, model: str = MODEL) -> List[Dict[str, Any]]:
-    """One synchronous call per (object, variant) not yet cached. Returns the records, cached or new."""
+def probe(client: Any, objects: Iterable[Dict[str, Any]], image_dir: Path, model: str, thinking: str,
+          cache_path: Path = CACHE_PATH) -> List[Dict[str, Any]]:
+    """One call per (object, variant) not yet cached. API, network and timeout errors propagate: nothing cached."""
     cache = load_cache(cache_path)
     records: List[Dict[str, Any]] = []
     for obj in objects:
         for variant in VARIANTS:
-            key = cache_key(obj, variant, model, effort)
+            key = cache_key(obj, variant, model, thinking)
             if key not in cache:
                 jpeg = (image_dir / image_name(obj, variant)).read_bytes()
-                start = time.time()
-                try:
-                    result = parse_response(client.messages.create(**request_params(obj, jpeg, effort, model)))
-                except Exception as exc:  # API errors are recorded, not retried here (the SDK retries 429/5xx)
-                    result = {"error": f"{type(exc).__name__}: {exc}"}
-                cache[key] = {"key": key, "seconds": round(time.time() - start, 2), **result}
+                at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                start = time.perf_counter()
+                result = parse_response(client.interactions.create(**request_params(obj, jpeg, model, thinking)))
+                cache[key] = {"key": key, "model": model, "thinking_level": thinking, "at": at,
+                              "seconds": round(time.perf_counter() - start, 2), **result}
                 append_cache(cache_path, cache[key])
             records.append(cache[key])
     return records
+
+
+def summarize(model: str, records: List[Dict[str, Any]], n_all: int) -> str:
+    ok = [r for r in records if "answer" in r]
+    errors: Dict[str, int] = {}
+    for r in records:
+        if "answer" not in r:
+            errors[r.get("error_type", "other")] = errors.get(r.get("error_type", "other"), 0) + 1
+    with_usage = [r for r in records if "usage" in r]
+    mean = lambda f: sum(f(r) for r in with_usage) / len(with_usage) if with_usage else 0.0  # noqa: E731
+    spent = sum(cost_usd(model, r["usage"]) for r in with_usage)
+    per_call = spent / len(records) if records else 0.0
+    return (f"[probe] {model}: {len(records)} calls, {len(ok)} valid, errors {errors or '{}'} | "
+            f"{mean(lambda r: r.get('seconds', 0.0)):.1f} s/call, tokens in {mean(lambda r: r['usage']['input_tokens']):.0f} "
+            f"out {mean(lambda r: r['usage']['output_tokens']):.0f} thinking {mean(lambda r: r['usage']['thought_tokens']):.0f} | "
+            f"${spent:.3f} spent, whole sample ({n_all} calls) ~${per_call * n_all:.2f}")
+
+
+def api_key(env_file: Path = PROJECT_ROOT / ".env") -> str:
+    """GEMINI_API_KEY from the environment, else from the worktree's .env. Never printed."""
+    key = os.environ.get(API_KEY_ENV)
+    if not key and env_file.is_file():
+        from dotenv import dotenv_values
+
+        key = dotenv_values(str(env_file)).get(API_KEY_ENV)
+    if not key:
+        raise SystemExit(f"{API_KEY_ENV} is not set (environment or {env_file}); no call was made")
+    return key
 
 
 # ---------------------------------------------------------------- stages
@@ -323,22 +391,27 @@ def stage_images(ds: NuScenesMini, out_dir: Path) -> None:
     print(f"[images] {len(objects) * len(VARIANTS)} images -> {image_dir}")
 
 
-def stage_probe(out_dir: Path, limit: Optional[int], effort: str) -> None:
-    import anthropic  # only this stage needs the SDK and a key
-
+def stage_probe(out_dir: Path, limit: Optional[int], models: Sequence[str], thinking: Optional[str],
+                client: Any = None) -> None:
+    unknown = [m for m in models if m not in PRICES]
+    if unknown:
+        raise SystemExit(f"Unknown model(s) {unknown}; choose from {sorted(PRICES)}")
+    bad_level = [m for m in models if thinking is not None and thinking not in THINKING_LEVELS[m]]
+    if bad_level:
+        raise SystemExit(f"thinking_level {thinking!r} is not allowed for {bad_level}; see THINKING_LEVELS")
     objects = json.loads((out_dir / "sample.json").read_text(encoding="utf-8"))
-    if "camera" not in objects[0]:
-        raise ValueError("Run --stage images first")
+    if not objects or "camera" not in objects[0]:
+        raise ValueError(f"{out_dir / 'sample.json'} has no imaged objects: run --stage sample and --stage images first")
+    if client is None:
+        key = api_key()  # before any call
+        from google import genai  # only this stage needs the SDK
+
+        client = genai.Client(api_key=key)
     picked = objects if limit is None else random.Random(SEED).sample(objects, min(limit, len(objects)))
-    records = probe(anthropic.Anthropic(), picked, out_dir / "images", effort)
-    ok = [r for r in records if "answer" in r]
-    spent = sum(cost_usd(r["usage"]) for r in records if "usage" in r)
-    print(f"[probe] {len(records)} calls, {len(ok)} answered, {len(records) - len(ok)} errors, ${spent:.3f}")
-    if records:
-        per_call = spent / len(records)
-        n_all = len(objects) * len(VARIANTS)
-        print(f"[probe] ${per_call:.4f}/call -> whole sample ({n_all} calls): ${per_call * n_all:.2f} sync, "
-              f"${per_call * n_all / 2:.2f} with the Batches API")
+    n_all = len(objects) * len(VARIANTS)
+    for model in models:
+        records = probe(client, picked, out_dir / "images", model, thinking or MIN_THINKING[model])
+        print(summarize(model, records, n_all))
 
 
 def main() -> int:
@@ -348,10 +421,11 @@ def main() -> int:
     parser.add_argument("--version", default="v1.0-mini")
     parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
     parser.add_argument("--limit", type=int, default=None, help="probe: only this many objects (seeded)")
-    parser.add_argument("--effort", choices=["low", "medium", "high"], default="high")
+    parser.add_argument("--model", nargs="+", default=list(PRICES), help=f"probe: one or more of {', '.join(PRICES)}")
+    parser.add_argument("--thinking", default=None, help="probe: thinking_level (default: the model's lowest)")
     args = parser.parse_args()
     if args.stage == "probe":
-        stage_probe(args.out_dir, args.limit, args.effort)
+        stage_probe(args.out_dir, args.limit, args.model, args.thinking)
         return 0
     ds = NuScenesMini(dataroot=args.dataroot, version=args.version)
     (stage_sample if args.stage == "sample" else stage_images)(ds, args.out_dir)

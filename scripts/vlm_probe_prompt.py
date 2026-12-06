@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Sequence
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 VIEW_DIRECTIONS = ("front", "rear", "left_side", "right_side", "unknown")
 
@@ -52,4 +52,6 @@ Step 2. Estimate the real size of this particular object in metres (length along
 height). Start from the class average and adjust it for the specific type you see (for example a small
 hatchback versus a large SUV, a child versus an adult, a rigid truck versus an articulated one).
 
-Answer with the JSON object only."""
+Answer with this JSON object only, no other text:
+{{"view_direction": "front" | "rear" | "left_side" | "right_side" | "unknown",
+ "dimensions": {{"length": <metres>, "width": <metres>, "height": <metres>}}}}"""

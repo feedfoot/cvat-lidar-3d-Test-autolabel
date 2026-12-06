@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
 from scripts.vlm_probe_gt import (
+    API_KEY_ENV,
     VARIANTS,
+    api_key,
     box_2d,
     cache_key,
+    cost_usd,
     camera_center_lidar,
     crop_window,
     image_name,
@@ -25,6 +30,7 @@ from scripts.vlm_probe_gt import (
     probe,
     ray_azimuth,
     sample_objects,
+    stage_probe,
     view_label,
 )
 from scripts.vlm_probe_prompt import PROMPT_VERSION
@@ -102,60 +108,140 @@ class CameraBoxTests(unittest.TestCase):
         self.assertGreaterEqual(y2 - y1, 512)
 
 
-def _fake_message(stop_reason: str = "end_turn", text: str = '{"view_direction": "rear", '
-                  '"dimensions": {"length": 4.5, "width": 1.9, "height": 1.5}}'):
+GOOD = '{"view_direction": "rear", "dimensions": {"length": 4.5, "width": 1.9, "height": 1.5}}'
+
+
+def _interaction(text=GOOD, status="completed"):
+    """Shape of google-genai's Interaction: status, output_text, usage.total_*_tokens."""
     return SimpleNamespace(
-        stop_reason=stop_reason, stop_details=None,
-        content=[SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=text)],
-        usage=SimpleNamespace(input_tokens=1500, output_tokens=300),
+        status=status, output_text=text, errors=None,
+        usage=SimpleNamespace(total_input_tokens=1500, total_output_tokens=40, total_thought_tokens=200),
     )
 
 
 class _FakeClient:
-    def __init__(self, message):
-        self.calls = 0
-        self.message = message
-        self.messages = SimpleNamespace(create=self._create)
+    """Stands in for genai.Client: client.interactions.create(**params) -> Interaction, or raises."""
+
+    def __init__(self, reply):
+        self.calls = []
+        self.reply = reply
+        self.interactions = SimpleNamespace(create=self._create)
 
     def _create(self, **params):
-        self.calls += 1
-        assert params["output_config"]["format"]["type"] == "json_schema"
-        assert params["messages"][0]["content"][0]["type"] == "image"
-        return self.message
+        self.calls.append(params)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
 
 
 class ProbeTests(unittest.TestCase):
     OBJ = {"sample_token": "s", "camera": "CAM_FRONT", "instance_token": "i", "category": "car"}
 
-    def _run(self, client):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            for v in VARIANTS:
-                (tmp / image_name(self.OBJ, v)).write_bytes(b"\xff\xd8jpeg")
-            cache = tmp / "cache.jsonl"
-            first = probe(client, [self.OBJ], tmp, "high", cache_path=cache)
-            second = probe(client, [self.OBJ], tmp, "high", cache_path=cache)
-            return first, second, load_cache(cache)
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        for v in VARIANTS:
+            (self.tmp / image_name(self.OBJ, v)).write_bytes(b"\xff\xd8jpeg")
+        self.cache = self.tmp / "cache.jsonl"
+
+    def _probe(self, client, model="gemini-3.8-flash", thinking="low"):
+        return probe(client, [self.OBJ], self.tmp, model, thinking, cache_path=self.cache)
 
     def test_answer_is_parsed_and_cached(self) -> None:
-        client = _FakeClient(_fake_message())
-        first, second, cache = self._run(client)
-        self.assertEqual(client.calls, len(VARIANTS))  # second run comes from the cache
+        client = _FakeClient(_interaction())
+        first = self._probe(client)
+        second = self._probe(client)
+        self.assertEqual(len(client.calls), len(VARIANTS))  # second run comes from the cache
         self.assertEqual(first, second)
         self.assertEqual(first[0]["answer"]["view_direction"], "rear")
-        self.assertEqual(first[0]["usage"], {"input_tokens": 1500, "output_tokens": 300})
-        self.assertIn(cache_key(self.OBJ, "crop", "claude-opus-5-5", "high"), cache)
+        self.assertEqual(first[0]["usage"], {"input_tokens": 1500, "output_tokens": 40, "thought_tokens": 200})
+        self.assertEqual(first[0]["thinking_level"], "low")
+        self.assertIn("at", first[0])
+        self.assertIn(cache_key(self.OBJ, "crop", "gemini-3.8-flash", "low"), load_cache(self.cache))
 
-    def test_refusal_and_bad_json_are_recorded_not_guessed(self) -> None:
-        refused, _, _ = self._run(_FakeClient(_fake_message(stop_reason="refusal")))
-        self.assertEqual(refused[0]["error"], "stop_reason=refusal")
-        self.assertNotIn("answer", refused[0])
-        broken, _, _ = self._run(_FakeClient(_fake_message(text="not json")))
-        self.assertTrue(broken[0]["error"].startswith("invalid JSON"))
+    def test_request_has_image_schema_and_thinking_level(self) -> None:
+        client = _FakeClient(_interaction())
+        self._probe(client, model="gemini-3.1-flash-lite", thinking="minimal")
+        params = client.calls[0]
+        self.assertEqual(params["model"], "gemini-3.1-flash-lite")
+        self.assertEqual(params["input"][0]["type"], "image")
+        self.assertEqual(params["input"][0]["mime_type"], "image/jpeg")
+        self.assertEqual(params["response_format"]["mime_type"], "application/json")
+        self.assertIn("view_direction", params["response_format"]["schema"]["properties"])
+        self.assertEqual(params["generation_config"]["thinking_level"], "minimal")
+        self.assertIs(params["store"], False)
 
-    def test_cache_key_holds_every_part(self) -> None:
+    def test_bad_answers_are_recorded_not_guessed(self) -> None:
+        cases = {
+            "invalid_json": _interaction("not json"),
+            "bad_view": _interaction(GOOD.replace("rear", "diagonal")),
+            "bad_size": _interaction(GOOD.replace("1.9", "0")),
+            "missing_key": _interaction('{"view_direction": "rear"}'),
+            "no_text": _interaction(""),
+            "bad_size NaN": _interaction(GOOD.replace("1.9", "NaN")),
+            "bad_size text": _interaction(GOOD.replace("1.9", '"wide"')),
+            "bad_size huge": _interaction(GOOD.replace("1.9", "9" * 400)),
+            "missing_key height": _interaction(GOOD.replace(', "height": 1.5', "")),
+            "status": _interaction(None, status="incomplete"),  # cut by max tokens / blocked
+        }
+        for kind, reply in cases.items():
+            with self.subTest(kind):
+                self.cache.unlink(missing_ok=True)
+                rec = self._probe(_FakeClient(reply))[0]
+                self.assertEqual(rec["error_type"], kind.split()[0])
+                self.assertNotIn("answer", rec)
+                self.assertIn(rec["key"], load_cache(self.cache))
+
+    def test_rate_limit_or_network_error_stops_the_run_and_caches_nothing(self) -> None:
+        for exc in (RuntimeError("429 RESOURCE_EXHAUSTED"), ConnectionError("down")):
+            with self.subTest(type(exc).__name__):
+                with self.assertRaises(type(exc)):
+                    self._probe(_FakeClient(exc))
+                self.assertEqual(load_cache(self.cache), {})
+        client = _FakeClient(_interaction())
+        self._probe(client)
+        self.assertEqual(len(client.calls), len(VARIANTS))  # called again next time
+
+    def test_cache_key_holds_model_and_thinking(self) -> None:
         key = cache_key(self.OBJ, "full", "m", "low")
         self.assertEqual(key.split("|"), ["s", "CAM_FRONT", "i", "full", PROMPT_VERSION, "m", "low"])
+        self.assertNotEqual(key, cache_key(self.OBJ, "full", "m", "minimal"))
+        self.assertNotEqual(key, cache_key(self.OBJ, "full", "n", "low"))
+
+    def test_cost_bills_thinking_at_the_output_price(self) -> None:
+        usage = {"input_tokens": 1_000_000, "output_tokens": 100_000, "thought_tokens": 900_000}
+        self.assertAlmostEqual(cost_usd("gemini-3.8-flash", usage), 0.75 + 3.75)
+
+
+class ApiKeyTests(unittest.TestCase):
+    def test_missing_key_stops_before_any_call(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "sample.json").write_text(json.dumps([{"camera": "CAM_FRONT"}]), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("scripts.vlm_probe_gt.api_key", lambda: api_key(tmp / ".env")):
+            with self.assertRaises(SystemExit) as ctx:
+                stage_probe(tmp, 1, ["gemini-3.8-flash"], None)
+        self.assertIn(API_KEY_ENV, str(ctx.exception))
+
+    def test_key_from_env_file_is_never_in_the_message(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / ".env").write_text(f"{API_KEY_ENV}=secret-value-123\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(api_key(tmp / ".env"), "secret-value-123")
+            with self.assertRaises(SystemExit) as ctx:
+                api_key(tmp / "missing.env")
+        self.assertNotIn("secret-value-123", str(ctx.exception))
+
+    def test_thinking_level_not_allowed_for_a_model_stops(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            stage_probe(Path("."), 1, ["gemini-3.1-flash-lite", "gemini-4-hydrogen"], "minimal")
+        self.assertIn("gemini-4-hydrogen", str(ctx.exception))
+
+    def test_unknown_model_stops_with_a_clear_message(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            stage_probe(Path("."), 1, ["gpt-x"], None)
+        self.assertIn("gpt-x", str(ctx.exception))
 
 
 if __name__ == "__main__":
