@@ -27,7 +27,6 @@ from scripts.vlm_probe_gt import (
     head_tail_ok,
     head_tail_report,
     camera_center_lidar,
-    crop_window,
     image_name,
     label_to_yaw,
     load_cache,
@@ -38,7 +37,7 @@ from scripts.vlm_probe_gt import (
     stage_probe,
     view_label,
 )
-from scripts.vlm_probe_prompt import PROMPT_VERSION
+from app.modules.lidar_3d.virtual_expert import PROMPT_VERSION, crop_window
 
 
 def _angle_diff(a: float, b: float) -> float:
