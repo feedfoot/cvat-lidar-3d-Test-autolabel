@@ -6,6 +6,7 @@ Stages (run in order; each reads what the previous one wrote under --out-dir):
     python scripts/vlm_probe_gt.py --dataroot <nuscenes> --stage images   # camera choice, green box, 2 variants
     python scripts/vlm_probe_gt.py --stage probe --limit 10                                  # paid API, 3 models
     python scripts/vlm_probe_gt.py --stage probe --model gemini-3.1-flash-lite --thinking low
+    python scripts/vlm_probe_gt.py --stage report                                             # head/tail vs G1
 
 The probe calls the Gemini API (google-genai, Interactions API) one request at a time, with GEMINI_API_KEY from
 the environment or the worktree's .env. Use a key with billing on: on the paid tier Google does not use the
@@ -51,6 +52,10 @@ THINKING_LEVELS = {
     "gemini-3.1-flash-lite": ("minimal", "low", "medium", "high"),
 }
 API_KEY_ENV = "GEMINI_API_KEY"
+# G1 (docs/AUTOEXPERT_PLAN.md): head/tail correct rate per gate group; "car" is parked + moving cars.
+G1_THRESHOLDS = {"car": 0.85, "truck_bus": 0.85, "pedestrian": 0.88, "two_wheeler": 0.88}
+GATE_GROUP = {"parked_car": "car", "moving_car": "car", "truck_bus": "truck_bus", "pedestrian": "pedestrian",
+              "two_wheeler": "two_wheeler"}
 
 GROUPS = ("parked_car", "moving_car", "pedestrian", "two_wheeler", "truck_bus")
 DIST_BINS: Tuple[Tuple[float, float], ...] = ((0.0, 20.0), (20.0, 40.0), (40.0, math.inf))
@@ -353,6 +358,71 @@ def api_key(env_file: Path = PROJECT_ROOT / ".env") -> str:
     return key
 
 
+# ---------------------------------------------------------------- report
+
+
+def head_tail_ok(view: str, phi: float, gt_yaw: float) -> Optional[bool]:
+    """True if the VLM's heading is within 90 deg of the GT (head and tail not swapped); None for 'unknown'."""
+    yaw = label_to_yaw(view, phi)
+    return None if yaw is None else abs(wrap_angle(yaw - gt_yaw)) < math.pi / 2
+
+
+def size_error(lwh: Sequence[float], gt_lwh: Sequence[float]) -> float:
+    """Mean relative error over length, width, height."""
+    return sum(abs(float(a) - float(g)) / float(g) for a, g in zip(lwh, gt_lwh)) / 3
+
+
+def head_tail_report(objects: List[Dict[str, Any]], records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Per (model, variant, gate group): answers, head/tail correct ('unknown' and errors count as wrong), G1 pass,
+    and the mean size error of the VLM next to the class prior's."""
+    by_obj = {(o["sample_token"], o["camera"], o["instance_token"]): o for o in objects}
+    cells: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for r in records:
+        sample, camera, instance, variant, _version, model, _thinking = r["key"].split("|")
+        obj = by_obj.get((sample, camera, instance))
+        if obj is None:
+            continue
+        c = cells.setdefault((model, variant, GATE_GROUP[obj["group"]]),
+                             {"n": 0, "correct": 0, "unknown": 0, "errors": 0, "size_vlm": [], "size_prior": []})
+        c["n"] += 1
+        if "answer" not in r:
+            c["errors"] += 1
+            continue
+        ok = head_tail_ok(r["answer"]["view_direction"], obj["phi"], obj["box"][6])
+        c["unknown"] += ok is None
+        c["correct"] += bool(ok)
+        dims = r["answer"]["dimensions"]
+        gt_lwh = obj["box"][3:6]
+        c["size_vlm"].append(size_error((dims["length"], dims["width"], dims["height"]), gt_lwh))
+        c["size_prior"].append(size_error(_PRIORS[obj["category"]], gt_lwh))
+    group_size: Dict[str, int] = {}
+    for o in objects:
+        group_size[GATE_GROUP[o["group"]]] = group_size.get(GATE_GROUP[o["group"]], 0) + 1
+    out: Dict[str, Any] = {}
+    for (model, variant, group), c in sorted(cells.items()):
+        rate = c["correct"] / c["n"]
+        complete = c["n"] == group_size[group]
+        out[f"{model}|{variant}|{group}"] = {
+            "model": model, "variant": variant, "group": group, "n": c["n"], "correct": c["correct"],
+            "unknown": c["unknown"], "errors": c["errors"], "rate": round(rate, 4),
+            "complete": complete, "g1_pass": complete and rate >= G1_THRESHOLDS[group],
+            "size_err_vlm": round(float(np.mean(c["size_vlm"])), 4) if c["size_vlm"] else None,
+            "size_err_prior": round(float(np.mean(c["size_prior"])), 4) if c["size_prior"] else None,
+        }
+    return out
+
+
+def cheapest_passing(report: Dict[str, Any]) -> Dict[str, Optional[Tuple[str, str]]]:
+    """Per gate group: the cheapest (model, variant) that passes G1 on the whole group, or None."""
+    by_price = sorted(PRICES, key=lambda m: PRICES[m])
+    out: Dict[str, Optional[Tuple[str, str]]] = {}
+    for group in G1_THRESHOLDS:
+        passing = [(by_price.index(c["model"]), -c["rate"], c["model"], c["variant"]) for c in report.values()
+                   if c["group"] == group and c["g1_pass"] and c["model"] in PRICES]
+        out[group] = (min(passing)[2], min(passing)[3]) if passing else None
+    return out
+
+
 # ---------------------------------------------------------------- stages
 
 
@@ -414,9 +484,26 @@ def stage_probe(out_dir: Path, limit: Optional[int], models: Sequence[str], thin
         print(summarize(model, records, n_all))
 
 
+def stage_report(out_dir: Path, cache_path: Path = CACHE_PATH) -> None:
+    objects = json.loads((out_dir / "sample.json").read_text(encoding="utf-8"))
+    records = [r for r in load_cache(cache_path).values() if r["key"].split("|")[4] == PROMPT_VERSION]
+    report = head_tail_report(objects, records)
+    (out_dir / "report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    print(f"[report] head/tail correct ('unknown' and errors count as wrong), prompt {PROMPT_VERSION}")
+    print(f"  {'model':<22} {'variant':<5} {'group':<12} {'n':>4} {'correct':>8} {'unk':>4} {'G1':>9}"
+          f" {'size err VLM':>13} {'prior':>6}")
+    for c in report.values():
+        verdict = ("pass" if c["g1_pass"] else "fail") if c["complete"] else "part"
+        gate = f"{verdict} {G1_THRESHOLDS[c['group']]:.0%}"
+        print(f"  {c['model']:<22} {c['variant']:<5} {c['group']:<12} {c['n']:4d} {c['rate']:8.1%} {c['unknown']:4d}"
+              f" {gate:>9} {c['size_err_vlm'] or 0:13.1%} {c['size_err_prior'] or 0:6.1%}")
+    for group, pick in cheapest_passing(report).items():
+        print(f"  cheapest passing G1 for {group}: {pick[0] + ' (' + pick[1] + ')' if pick else 'none'}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--stage", choices=["sample", "images", "probe"], required=True)
+    parser.add_argument("--stage", choices=["sample", "images", "probe", "report"], required=True)
     parser.add_argument("--dataroot", type=Path, default=PROJECT_ROOT / "datasets" / "nuscenes")
     parser.add_argument("--version", default="v1.0-mini")
     parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
@@ -426,6 +513,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.stage == "probe":
         stage_probe(args.out_dir, args.limit, args.model, args.thinking)
+        return 0
+    if args.stage == "report":
+        stage_report(args.out_dir)
         return 0
     ds = NuScenesMini(dataroot=args.dataroot, version=args.version)
     (stage_sample if args.stage == "sample" else stage_images)(ds, args.out_dir)

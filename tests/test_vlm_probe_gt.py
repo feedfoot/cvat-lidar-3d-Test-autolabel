@@ -20,7 +20,10 @@ from scripts.vlm_probe_gt import (
     api_key,
     box_2d,
     cache_key,
+    cheapest_passing,
     cost_usd,
+    head_tail_ok,
+    head_tail_report,
     camera_center_lidar,
     crop_window,
     image_name,
@@ -210,6 +213,36 @@ class ProbeTests(unittest.TestCase):
     def test_cost_bills_thinking_at_the_output_price(self) -> None:
         usage = {"input_tokens": 1_000_000, "output_tokens": 100_000, "thought_tokens": 900_000}
         self.assertAlmostEqual(cost_usd("gemini-3.8-flash", usage), 0.75 + 3.75)
+
+
+class ReportTests(unittest.TestCase):
+    def test_head_tail_is_right_within_90_degrees_and_unknown_is_none(self) -> None:
+        self.assertTrue(head_tail_ok("rear", 0.0, 0.3))
+        self.assertTrue(head_tail_ok("left_side", 0.0, math.pi / 2 + 0.6))
+        self.assertFalse(head_tail_ok("front", 0.0, 0.2))  # 180 deg flip
+        self.assertIsNone(head_tail_ok("unknown", 0.0, 0.0))
+
+    def test_report_counts_unknown_and_errors_as_wrong_and_picks_cheapest_passing(self) -> None:
+        objects = [{"sample_token": f"s{i}", "camera": "C", "instance_token": f"i{i}", "group": "parked_car",
+                    "category": "car", "phi": 0.0, "box": [10, 0, 0, 4.6, 2.0, 1.6, 0.0]} for i in range(10)]
+        def rec(i, model, view, ok=True):
+            r = {"key": f"s{i}|C|i{i}|crop|v2|{model}|low"}
+            if ok:
+                r["answer"] = {"view_direction": view, "dimensions": {"length": 4.6, "width": 2.0, "height": 1.6}}
+            return r
+        records = [rec(i, "gemini-3.8-flash", "rear") for i in range(9)] + [rec(9, "gemini-3.8-flash", "unknown")]
+        records += [rec(i, "gemini-3.1-flash-lite", "rear") for i in range(8)]
+        records += [rec(8, "gemini-3.1-flash-lite", "front"), rec(9, "gemini-3.1-flash-lite", "", ok=False)]
+        report = head_tail_report(objects, records)
+        flash = report["gemini-3.8-flash|crop|car"]
+        self.assertEqual((flash["n"], flash["correct"], flash["unknown"], flash["g1_pass"]), (10, 9, 1, True))
+        lite = report["gemini-3.1-flash-lite|crop|car"]
+        self.assertEqual((lite["correct"], lite["errors"], lite["g1_pass"]), (8, 1, False))
+        self.assertEqual(flash["size_err_vlm"], 0.0)
+        self.assertEqual(cheapest_passing(report)["car"], ("gemini-3.8-flash", "crop"))
+        self.assertIsNone(cheapest_passing(report)["pedestrian"])
+        partial = head_tail_report(objects, records[:5])["gemini-3.8-flash|crop|car"]
+        self.assertEqual((partial["rate"], partial["complete"], partial["g1_pass"]), (1.0, False, False))
 
 
 class ApiKeyTests(unittest.TestCase):
