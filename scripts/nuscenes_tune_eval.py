@@ -33,10 +33,15 @@ from app.modules.lidar_3d.nuscenes_dataset import (
     MINI_VAL_SCENES,
     NuScenesMini,
 )
+from app.modules.lidar_3d.autoexpert_results import AUTHOR_SCORE_THRESHOLD, author_preds
 from app.modules.lidar_3d.nuscenes_detector2d import NuScenesDetector2D
 from app.modules.lidar_3d.nuscenes_eval import (
     CLASS_RANGE_M,
+    LT3D_CLASS_RANGE_M,
+    LT3D_MIN_PRECISION,
+    LT3D_MIN_RECALL,
     evaluate_nuscenes,
+    evaluate_ready_boxes,
     evaluate_temporal_and_overlap,
     format_eval_table,
 )
@@ -49,6 +54,9 @@ from app.modules.lidar_3d.nuscenes_pipeline import (
 )
 from app.modules.lidar_3d.nuscenes_tracker import NuScenesGlobalTracker, apply_strict_non_overlap_nms
 from app.modules.lidar_3d.nuscenes_profile import (
+    LT3D_CLASSES,
+    LT3D_TO_DET,
+    NUSC_CATEGORY_TO_LT3D,
     NUSC_DET_CLASSES,
     parse_nuscenes_pcd_header,
 )
@@ -202,35 +210,23 @@ def _evaluate_pipeline_tokens(
     det = detector or NuScenesDetector2D(PROJECT_ROOT)
     preds_by_frame: Dict[str, List[Dict[str, Any]]] = {}
     gts_by_frame: Dict[str, List[Dict[str, Any]]] = {}
-    calibs_ordered: List[Tuple[str, Any]] = []
-
-    scenes_grouped: List[Tuple[str, List[Tuple[int, str, Any, Dict[str, Any]]]]] = []
-    cur_scene: Optional[str] = None
-    cur_list: List[Tuple[int, str, Any, Dict[str, Any]]] = []
-
-    for fidx, tok in enumerate(tokens):
-        img_paths = ds.image_paths(tok)
-        all_cached = all((cache_dir / f"{tok}_{cam}.pkl").is_file() for cam in img_paths)
-        smp = ds.load_sample(tok, load_images=(not all_cached))
-        dets_by_cam = det.detect_sample(
-            tok, smp.images, cache_dir=cache_dir, cameras=list(img_paths.keys())
-        )
-        gts_by_frame[tok] = ds.load_gt(tok)
-        calibs_ordered.append((tok, smp.calib))
-
-        if smp.scene_name != cur_scene:
-            if cur_list:
-                scenes_grouped.append((str(cur_scene), cur_list))
-            cur_scene = smp.scene_name
-            cur_list = []
-        cur_list.append((fidx, tok, smp, dets_by_cam))
-    if cur_list:
-        scenes_grouped.append((str(cur_scene), cur_list))
-
     ordered_preds: Dict[int, List[Dict[str, Any]]] = {}
     ordered_calibs: Dict[int, Any] = {}
-    tok_by_idx: Dict[int, str] = {}
-    for _sname, items in scenes_grouped:
+    fidx_of = {tok: i for i, tok in enumerate(tokens)}
+    scene_frames = _scene_frames(ds, tokens)
+
+    # One scene at a time: holding the point clouds of all val frames at once runs out of memory.
+    for scene_tokens in scene_frames.values():
+        items: List[Tuple[int, str, Any, Dict[str, Any]]] = []
+        for tok in scene_tokens:
+            img_paths = ds.image_paths(tok)
+            all_cached = all((cache_dir / f"{tok}_{cam}.pkl").is_file() for cam in img_paths)
+            smp = ds.load_sample(tok, load_images=(not all_cached))
+            dets_by_cam = det.detect_sample(
+                tok, smp.images, cache_dir=cache_dir, cameras=list(img_paths.keys())
+            )
+            gts_by_frame[tok] = ds.load_gt(tok)
+            items.append((fidx_of[tok], tok, smp, dets_by_cam))
         seq_input = [(fidx, smp.points, smp.calib, dets) for fidx, _tok, smp, dets in items]
         seq_out = pipeline.process_sequence(seq_input, global_confidence_floor=0.0)
         if postprocess:
@@ -241,10 +237,15 @@ def _evaluate_pipeline_tokens(
             preds_by_frame[tok] = p_dicts
             ordered_preds[fidx] = p_dicts
             ordered_calibs[fidx] = smp.calib
-            tok_by_idx[fidx] = tok
 
     metrics = evaluate_nuscenes(preds_by_frame, gts_by_frame)
     metrics["temporal_and_overlap"] = evaluate_temporal_and_overlap(ordered_preds, ordered_calibs)
+    metrics["ready_boxes"] = evaluate_ready_boxes(preds_by_frame, gts_by_frame, scene_frames, check_ids=True)
+    # Without the ID condition, to compare with the AutoExpert authors' results (they have no track ids).
+    metrics["ready_boxes_no_id"] = evaluate_ready_boxes(preds_by_frame, gts_by_frame, scene_frames, check_ids=False)
+    metrics["flip_parked"] = _parked_flips(metrics)
+    # Record what was scored: val keeps only scenes whose files are present, which can change.
+    metrics["scenes"] = sorted(scene_frames)
     return metrics
 
 
@@ -524,11 +525,104 @@ def _flip_line(stats: Dict[str, Any]) -> str:
     return f"{stats['flips']}/{stats['tp']} = {100 * stats['flip_rate']:.1f}%{static}"
 
 
-def stage_eval(ds: NuScenesMini, out_dir: Path, cache_dir: Path, vru_heading_mode: str = "full") -> None:
+def _eval_sets(ds: NuScenesMini) -> List[Tuple[str, List[str]]]:
+    """The held-out sets to score: the default mini sets when their files exist, then val4 and val.
+
+    On v1.0-trainval only val keyframes are downloaded, so scene-0061 (train) is skipped there.
+    """
+    sets: List[Tuple[str, List[str]]] = [("mini_val", ds.split_sample_tokens("mini_val"))]
+    if "scene-0061" in ds.scenes_by_name and ds.scene_has_files("scene-0061"):
+        sets.append(("scene0061_10f", ds.scene_sample_tokens("scene-0061", max_samples=10)))
+        sets.append(("scene0061_full", ds.scene_sample_tokens("scene-0061")))
+    sets.append(("val4", ds.split_sample_tokens("val4")))
+    val_tokens = ds.split_sample_tokens("val")
+    if len(val_tokens) > len(sets[-1][1]):  # more than the val4 scenes: real val data is present
+        sets.append(("val", val_tokens))
+    return [(tag, toks) for tag, toks in sets if toks]
+
+
+VEHICLE_CLASSES: Tuple[str, ...] = ("car", "truck", "bus", "trailer", "construction_vehicle", "emergency_vehicle")
+
+
+def _parked_flips(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """180-degree flips among matched static (parked) vehicles, summed over the vehicle classes present."""
+    flips = tp = 0
+    for cls in VEHICLE_CLASSES:
+        stats = (metrics["per_class"].get(cls) or {}).get("flip") or {}
+        flips += int(stats.get("static_flips", 0))
+        tp += int(stats.get("static_tp", 0))
+    return {"flips": flips, "tp": tp, "flip_rate": round(flips / tp, 4) if tp else None}
+
+
+def _scene_frames(ds: NuScenesMini, tokens: List[str]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for tok in tokens:
+        out.setdefault(ds.scenes_by_tok[ds.samples_by_tok[tok]["scene_token"]]["name"], []).append(tok)
+    return out
+
+
+def _evaluate_author(ds: NuScenesMini, tokens: List[str], path: Path) -> Dict[str, Any]:
+    """Score the AutoExpert authors' 3D results on ``tokens``: 18 classes, folded to 10, ready boxes."""
+    results = json.loads(path.read_text(encoding="utf-8"))["results"]
+    if set(results) != set(tokens):
+        raise ValueError(f"{path}: {len(results)} samples, expected the {len(tokens)} samples of this set")
+    gts18 = {t: ds.load_gt(t, NUSC_CATEGORY_TO_LT3D) for t in tokens}
+    gts10 = {t: ds.load_gt(t) for t in tokens}
+    all18 = author_preds(ds, results, 0.0)
+    out: Dict[str, Any] = {
+        "lt3d_18": evaluate_nuscenes(
+            all18, gts18, LT3D_CLASSES, LT3D_CLASS_RANGE_M, LT3D_MIN_PRECISION, LT3D_MIN_RECALL, devkit_interp=True
+        ),
+        # The paper's numbers use min precision / recall 0.1 (checked on all of val: MHT 0.192 vs 0.191 here).
+        "paper_18": evaluate_nuscenes(all18, gts18, LT3D_CLASSES, LT3D_CLASS_RANGE_M, devkit_interp=True),
+        "det_10": evaluate_nuscenes(author_preds(ds, results, 0.0, LT3D_TO_DET), gts10),
+    }
+    for key in ("lt3d_18", "det_10"):
+        out[key]["flip_parked"] = _parked_flips(out[key])
+    frames = _scene_frames(ds, tokens)
+    out["ready_18"] = evaluate_ready_boxes(
+        author_preds(ds, results, AUTHOR_SCORE_THRESHOLD), gts18, frames, check_ids=False,
+        classes=LT3D_CLASSES, class_range=LT3D_CLASS_RANGE_M,
+    )
+    out["ready_10"] = evaluate_ready_boxes(
+        author_preds(ds, results, AUTHOR_SCORE_THRESHOLD, LT3D_TO_DET), gts10, frames, check_ids=False
+    )
+    return out
+
+
+def _baseline_row(name: str, m: Dict[str, Any], ready: Dict[str, Any]) -> str:
+    vru = m.get("flip_vru") or {}
+    parked = m.get("flip_parked") or {}
+    pct = lambda v: "n/a" if v is None else f"{100 * v:.1f}%"  # noqa: E731
+    return (
+        f"  {name:<24} mAP={m['mAP']:.4f} mAOE={m['mAOE']:.3f} mASE={m['mASE']:.3f} "
+        f"flip VRU={pct(vru.get('flip_rate'))} parked={pct(parked.get('flip_rate'))} | {_ready_line(ready)}"
+    )
+
+
+def _ready_line(r: Dict[str, Any]) -> str:
+    if not r.get("gt_total"):
+        return "n/a"
+    return (
+        f"ready {100 * r['ready_rate']:.1f}% | fix {100 * r['fix_rate']:.1f}% | "
+        f"missing {100 * r['missing_rate']:.1f}% of {r['gt_total']} GT | extra {r['extra_per_frame']}/frame | "
+        f"fails {r['fail_reasons']} | id_checked={r['id_checked']}"
+    )
+
+
+def stage_eval(
+    ds: NuScenesMini,
+    out_dir: Path,
+    cache_dir: Path,
+    vru_heading_mode: str = "full",
+    author_dir: Optional[Path] = None,
+) -> None:
     """Evaluate tuned pipeline on held-out ``mini_val`` and ``scene-0061`` (10f & full).
 
     With ``vru_heading_mode="simplified"`` results are saved with a ``_simplified`` suffix and,
     when the ``full`` results exist, the pedestrian / two-wheeler flip rates are compared.
+    With ``author_dir`` (holding ``3D_results_<set>.json`` from ``autoexpert_filter_results.py``), the
+    AutoExpert authors' results are scored next to the engine on ``val4`` and ``val``.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_tuned_config()
@@ -536,15 +630,23 @@ def stage_eval(ds: NuScenesMini, out_dir: Path, cache_dir: Path, vru_heading_mod
     suffix = "" if vru_heading_mode == "full" else f"_{vru_heading_mode}"
     det = NuScenesDetector2D(PROJECT_ROOT)
 
-    for tag, tokens in (
-        ("mini_val", ds.split_sample_tokens("mini_val")),
-        ("scene0061_10f", ds.scene_sample_tokens("scene-0061", max_samples=10)),
-        ("scene0061_full", ds.scene_sample_tokens("scene-0061")),
-    ):
+    for tag, tokens in _eval_sets(ds):
         metrics = _evaluate_pipeline_tokens(ds, tokens, cfg, cache_dir, detector=det)
         print(format_eval_table(metrics, title=f"Tuned Pipeline ({tag}, VRU heading: {vru_heading_mode})"))
         print(f"Temporal & overlap [{tag}]: {metrics.get('temporal_and_overlap', {})}")
+        print(f"Ready boxes [{tag}]: {_ready_line(metrics['ready_boxes'])}")
         (out_dir / f"tuned_{tag}{suffix}.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+        if author_dir is not None and tag in ("val4", "val"):
+            author = _evaluate_author(ds, tokens, author_dir / f"3D_results_{tag}.json")
+            (out_dir / f"autoexpert_{tag}.json").write_text(json.dumps(author, indent=2), encoding="utf-8")
+            print(f"Baseline [{tag}] ({len(metrics['scenes'])} scenes; authors: score >= 0 for mAP, "
+                  f">= {AUTHOR_SCORE_THRESHOLD} for ready boxes, no ID check):")
+            print(_baseline_row("engine (10 cls, ID)", metrics, metrics["ready_boxes"]))
+            print(_baseline_row("engine (10 cls, no ID)", metrics, metrics["ready_boxes_no_id"]))
+            print(_baseline_row("authors (18 cls, LT3D)", author["lt3d_18"], author["ready_18"]))
+            print(f"  {'authors (18 cls, paper)':<24} mAP={author['paper_18']['mAP']:.4f}")
+            print(_baseline_row("authors -> 10 cls", author["det_10"], author["ready_10"]))
 
         full_path = out_dir / f"tuned_{tag}.json"
         if suffix and full_path.is_file():
@@ -584,6 +686,12 @@ def main() -> int:
         default="full",
         help="eval stage: pedestrian / cyclist heading from the full pose fitter or the simplified one",
     )
+    parser.add_argument(
+        "--author-dir",
+        type=Path,
+        default=None,
+        help="eval stage: folder with the AutoExpert authors' 3D_results_<set>.json, scored on val4 and val",
+    )
     args = parser.parse_args()
 
     ds = NuScenesMini(dataroot=args.dataroot, version=args.version)
@@ -594,7 +702,7 @@ def main() -> int:
     elif args.stage == "tune":
         stage_tune(ds, args.out_dir, args.cache_dir)
     elif args.stage == "eval":
-        stage_eval(ds, args.out_dir, args.cache_dir, vru_heading_mode=args.vru_heading_mode)
+        stage_eval(ds, args.out_dir, args.cache_dir, vru_heading_mode=args.vru_heading_mode, author_dir=args.author_dir)
     return 0
 
 
