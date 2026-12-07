@@ -905,8 +905,6 @@ class NuScenesGlobalTracker:
         ans, _why = self.expert.ask(calib.sample_token, calib.cameras[o.cand.camera], o.cand.box7, cls_type)
         if ans is None or ans.yaw_lidar is None:
             return None, ans, o.seq_pos
-        if calib.T_lidar_to_global is None:
-            raise ValueError(f"Sample {calib.sample_token}: no LiDAR pose for the VLM heading")
         T = np.asarray(calib.T_lidar_to_global, dtype=np.float64)
         return wrap_angle(ans.yaw_lidar + math.atan2(T[1, 0], T[0, 0])), ans, o.seq_pos
 
@@ -914,6 +912,7 @@ class NuScenesGlobalTracker:
         self,
         tr: _TrackRecord,
         frame_records: List[Tuple[int, NuScenesFrameCalib, List[FrameCandidate3D]]],
+        ask_vlm: bool = False,
     ) -> None:
         obs = tr.obs
         if not obs:
@@ -1024,7 +1023,9 @@ class NuScenesGlobalTracker:
                 )
                 yaw_g = wrap_angle(axis_yaw if sign_vote >= 0.0 else axis_yaw + math.pi)
             # LiDAR keeps the axis; the VLM only picks which end is the front.
-            vlm_yaw, vlm_ans, vlm_sp = self._ask_expert(tr, consensus_cls, frame_records)
+            vlm_yaw = None
+            if ask_vlm:
+                vlm_yaw, vlm_ans, vlm_sp = self._ask_expert(tr, consensus_cls, frame_records)
             if vlm_yaw is not None:
                 if _axis_angle_diff(vlm_yaw, axis_yaw) <= VLM_AXIS_TOL_RAD:
                     yaw_g = wrap_angle(axis_yaw if math.cos(vlm_yaw - axis_yaw) >= 0.0 else axis_yaw + math.pi)
@@ -1078,7 +1079,7 @@ class NuScenesGlobalTracker:
             is_fast = consensus_cls in RIGID_VEHICLE_CLASSES + TWO_WHEELER_CLASSES and bool(
                 np.any(np.linalg.norm(vel_sm, axis=1) >= MOVING_SPEED_MPS)
             )
-            if self.vlm_mode == "direction_size" or not is_fast:
+            if ask_vlm and (self.vlm_mode == "direction_size" or not is_fast):
                 vlm_yaw, vlm_ans, vlm_sp = self._ask_expert(tr, consensus_cls, frame_records)
                 if vlm_yaw is not None:
                     mean_yaw = math.atan2(float(np.mean(np.sin(raw_yaws))), float(np.mean(np.cos(raw_yaws))))
@@ -1128,7 +1129,7 @@ class NuScenesGlobalTracker:
                 num_pts=o.cand.num_pts,
                 valid_kpts=o.cand.valid_kpts,
                 yaw_source=yaw_source or o.cand.yaw_source,
-                flag_color="YELLOW" if vlm_conflict else o.cand.flag_color,
+                flag_color="YELLOW" if vlm_conflict and o.cand.flag_color == "GREEN" else o.cand.flag_color,
                 branch_attr="B_pose_guided" if consensus_cls in VRU_BRANCH_CLASSES else "A_vehicle_lshape",
                 camera=o.cand.camera,
                 is_monocular=o.cand.is_monocular,
@@ -1186,13 +1187,17 @@ class NuScenesGlobalTracker:
         """
         if not frame_records:
             return {}
+        if self.expert is not None:
+            for fidx, calib, _cands in frame_records:
+                if calib.T_lidar_to_global is None:
+                    raise ConfigurationError(
+                        f"Frame {fidx} (sample {calib.sample_token}): no LiDAR pose for the VLM heading"
+                    )
 
         tracks = self._associate_sequence(frame_records)
         if self.static_first:
             tracks = self._stitch_static_tracks(tracks)
         for tr in tracks:
-            if should_cancel is not None and should_cancel():
-                raise CancelledError("3D tracking cancelled by user.")
             self._refine_single_track(tr, frame_records)
 
         # T4a: Deduplicate tracks overlapping on >= 50% of co-visible frames
@@ -1223,19 +1228,30 @@ class NuScenesGlobalTracker:
             if not dup:
                 kept_tracks.append(tr)
 
-        # T4b: Build per-frame candidate pools (filtering weak interior 1-frame flickers)
+        # Drop weak interior 1-frame flickers
         n_frames = len(frame_records)
+        kept_tracks = [
+            tr for tr in kept_tracks
+            if not (
+                len(tr.obs) == 1
+                and 0 < tr.obs[0].seq_pos < n_frames - 1
+                and (tr.obs[0].cand.is_monocular or float(tr.obs[0].cand.fused_conf) < self.single_frame_min_conf)
+            )
+        ]
+
+        # Refine again with the VLM, only for the tracks that are left: each question costs money.
+        if self.expert is not None:
+            for tr in kept_tracks:
+                if should_cancel is not None and should_cancel():
+                    raise CancelledError("3D tracking cancelled by user.")
+                self._refine_single_track(tr, frame_records, ask_vlm=True)
+
+        # T4b: Build per-frame candidate pools
         per_frame_items: Dict[int, List[Tuple[FrameCandidate3D, int, bool]]] = {
             seq_pos: [] for seq_pos in range(n_frames)
         }
         for tr in kept_tracks:
             hits = len(tr.obs)
-            is_single_interior = hits == 1 and (0 < tr.obs[0].seq_pos < n_frames - 1)
-            if is_single_interior:
-                c0 = tr.obs[0].cand
-                if c0.is_monocular or float(c0.fused_conf) < self.single_frame_min_conf:
-                    continue
-
             for sp, (b_g, base_cand, is_occluded_interp) in tr.refined_by_seqpos.items():
                 calib = frame_records[sp][1]
                 T_l2g = (

@@ -112,12 +112,33 @@ class HeadingTests(unittest.TestCase):
         self.assertEqual((preds[0].attributes["yaw_source"], preds[0].attributes["vlm_view"]), ("l_shape", "unknown"))
         self.assertEqual(preds[0].attributes["lqs_flag"], "OK")
 
-    def test_missing_pose_of_the_asked_frame_fails_loudly(self) -> None:
+    def test_conflict_does_not_soften_a_poor_flag(self) -> None:
         frames = _parked([AXIS] * 4)
-        for _f, cal, _c in frames:
-            cal.T_lidar_to_global = None
-        with self.assertRaisesRegex(ValueError, "no LiDAR pose"):
-            _run(frames, "direction", _FakeExpert("rear", AXIS))
+        frames[1][2][0].flag_color = "RED"
+        preds = _run(frames, "direction", _FakeExpert("left_side", AXIS + math.pi / 2))
+        self.assertEqual([p.attributes["lqs_flag"] for p in preds], ["REVIEW", "POOR", "REVIEW", "REVIEW"])
+
+    def test_missing_pose_names_the_frame_before_any_question(self) -> None:
+        frames = _parked([AXIS] * 4)
+        frames[2][1].T_lidar_to_global = None
+        expert = _FakeExpert("rear", AXIS)
+        with self.assertRaisesRegex(ConfigurationError, "Frame 2 .*no LiDAR pose"):
+            _run(frames, "direction", expert)
+        self.assertEqual(expert.calls, [])
+
+    def test_dropped_tracks_are_not_asked(self) -> None:
+        frames = _parked([AXIS] * 4)
+        flicker = _cand([-15.0, 20.0, -1.0, 4.6, 1.95, 1.65, 0.0])  # seen in one middle frame, weak
+        flicker.fused_conf = 0.05
+        frames[1][2].append(flicker)
+        for f, _cal, cands in frames:  # a second track on top of the parked car
+            cands.append(_cand([5.6, 20.0 - 2.5 * f, -1.0, 4.6, 1.95, 1.65, AXIS], num_pts=20))
+        expert = _FakeExpert("rear", AXIS)
+        tracker = NuScenesGlobalTracker(NuScenesPipelineConfig(vlm_mode="direction"), expert=expert)
+        self.assertEqual(len(tracker._associate_sequence(frames)), 3)
+        out = tracker.refine_sequence(frames)
+        self.assertEqual([len(out[f]) for f in sorted(out)], [1] * 4)
+        self.assertEqual(len(expert.calls), 1)
 
     def test_cancel_stops_before_the_next_question(self) -> None:
         frames = [(f, c, cands + [_cand([-15.0, 20.0 - 2.5 * f, -1.0, 4.6, 1.95, 1.65, 0.0])])
