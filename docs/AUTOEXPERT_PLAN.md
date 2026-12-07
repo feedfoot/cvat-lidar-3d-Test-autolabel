@@ -116,6 +116,8 @@ Sáu vai trò hay được kể cho VLM thật ra là ba việc trong AutoExpert
 
 Kết quả G2 (07/12/2026, val 150 cảnh, `direction`, trả lời VLM lấy từ cache): **đạt**. Lật xe đỗ 27,9% → 7,1%; lật VRU 16,7% → 16,7%; hộp dùng được ngay 6,1% → 7,0%; mAP 0,1945 → 0,1945; mAOE 1,074 → 0,910. `direction_size` để tắt: câu trả lời kích thước của lần chạy Batch trên val sai định dạng, nên chưa so được mASE trên val.
 
+Kết quả 2.8 (07/12/2026): Auto Label mặc định `vlm_mode=direction`. Server CVAT 2.81 không có job 62, nên thử trên job 41 (task 42, scene-0916, 41 frame, giữ rỗng để thử ghi). 126 xe được hỏi (121 câu lấy từ cache). CVAT lưu đúng 179 track, 1.293 hộp, kể cả `yaw_source` và `vlm_view`; undo xong job rỗng lại. So với lần chạy offline: 1.243/1.320 hộp khớp trong 0,5 m, 761 hộp giống hẳn, 131 hộp khớp nhưng ngược hướng; không giống hoàn toàn, chưa tìm nguyên nhân. Ngược hướng so với GT (car, truck, bus): sidecar 11,0%, offline 11,5%. Task tạo trước khi có dòng `NUSCENES_POSE` phải ước lượng vị trí xe nên kém hơn (job 38: 19,2%); nên tạo lại task. Câu hỏi được gửi lần lượt, khoảng 4–7 giây mỗi câu.
+
 ## GĐ3 — GroundingDINO tinh chỉnh + 18 class (5 ngày)
 
 | # | Việc | Chi tiết | File / khu vực | Xong khi |
