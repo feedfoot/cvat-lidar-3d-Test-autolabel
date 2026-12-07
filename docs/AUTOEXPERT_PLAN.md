@@ -118,6 +118,8 @@ Kết quả G2 (07/12/2026, val 150 cảnh, `direction`, trả lời VLM lấy t
 
 Kết quả 2.8 (07/12/2026): Auto Label mặc định `vlm_mode=direction`. Server CVAT 2.81 không có job 62, nên thử trên job 41 (task 42, scene-0916, 41 frame, giữ rỗng để thử ghi). 126 xe được hỏi (121 câu lấy từ cache). CVAT lưu đúng 179 track, 1.293 hộp, kể cả `yaw_source` và `vlm_view`; undo xong job rỗng lại. So với lần chạy offline: 1.243/1.320 hộp khớp trong 0,5 m, 761 hộp giống hẳn, 131 hộp khớp nhưng ngược hướng; không giống hoàn toàn, chưa tìm nguyên nhân. Ngược hướng so với GT (car, truck, bus): sidecar 11,0%, offline 11,5%. Task tạo trước khi có dòng `NUSCENES_POSE` phải ước lượng vị trí xe nên kém hơn (job 38: 19,2%); nên tạo lại task. Câu hỏi được gửi lần lượt, khoảng 4–7 giây mỗi câu.
 
+Sửa kích thước ô tô (07/12/2026, ngoài kế hoạch gốc): LiDAR thường chỉ thấy một phía xe nên hộp nhỏ hơn GT khoảng 10%. Cỡ tối thiểu của ô tô nâng lên 97% dài, 95% rộng, 97% cao của cỡ trung bình (`CAR_SIZE_FLOOR`), chọn trên 6 cảnh mini ngoài val. Val 150 cảnh, tắt VLM, trước → sau: hộp dùng được ngay 6,1% → 11,3% (ô tô 11,3% → 23,4%); ô tô sai kích thước 21.449 → 10.278; mASE 0,430 → 0,420; hộp thừa mỗi frame 4,80 → 4,79; lật xe đỗ 27,9% → 27,4%. Kém đi một chút: mAP 0,1945 → 0,1940, AP ô tô 0,427 → 0,423, ô tô bị sót 43,3% → 44,0%, sai tâm ô tô 0,351 → 0,369 m. Chưa đo lại với `direction`: khung 2D gửi VLM đổi theo kích thước nên phải hỏi lại (tốn tiền).
+
 ## GĐ3 — GroundingDINO tinh chỉnh + 18 class (5 ngày)
 
 | # | Việc | Chi tiết | File / khu vực | Xong khi |

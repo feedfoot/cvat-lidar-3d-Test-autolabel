@@ -103,6 +103,10 @@ DEFAULT_CONF_THRESHOLDS: Dict[str, float] = {
     "barrier": 0.16,
 }
 
+# Smallest (l, w, h) of a fitted car, as a share of the class prior. LiDAR sees only part of most cars, so this
+# is the size they get. Tuned on the six mini scenes outside val.
+CAR_SIZE_FLOOR = (0.97, 0.95, 0.97)
+
 
 @dataclass
 class NuScenesPipelineConfig:
@@ -1493,7 +1497,8 @@ class NuScenesFrustumPipeline:
         gz = ground_est.ground_z(float(med[0]), float(med[1]))
         z_pct = 99.0 if (cls_type in VEHICLE_CLASSES and len(pts_xyz) >= 40) else 98.0
         z_top = float(np.percentile(pts_xyz[:, 2], z_pct)) + 0.04
-        final_h = float(np.clip(max(z_top - gz, prior_h * 0.85), prior_h * lo_s, prior_h * hi_s))
+        h_floor = CAR_SIZE_FLOOR[2] if cls_type == "car" else 0.85
+        final_h = float(np.clip(max(z_top - gz, prior_h * h_floor), prior_h * lo_s, prior_h * hi_s))
         center_z = gz + 0.5 * final_h
 
         seeds = [
@@ -1569,7 +1574,10 @@ class NuScenesFrustumPipeline:
             obs_l = mx_x - mn_x
             obs_w = mx_y - mn_y
 
-            if sparse:
+            if cls_type == "car":
+                cand_l = float(np.clip(max(obs_l, prior_l * CAR_SIZE_FLOOR[0]), prior_l * lo_s, prior_l * hi_s))
+                cand_w = float(np.clip(max(obs_w, prior_w * CAR_SIZE_FLOOR[1]), prior_w * lo_s, prior_w * hi_s))
+            elif sparse:
                 cand_l = float(np.clip(0.35 * obs_l + 0.65 * prior_l, prior_l * lo_s, prior_l * hi_s))
                 cand_w = float(np.clip(0.35 * obs_w + 0.65 * prior_w, prior_w * lo_s, prior_w * hi_s))
             elif dense_large:

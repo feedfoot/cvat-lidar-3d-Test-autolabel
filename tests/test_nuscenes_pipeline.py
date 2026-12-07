@@ -13,6 +13,7 @@ import numpy as np
 from app.modules.lidar_3d.nuscenes_detector2d import Det2D
 from app.modules.lidar_3d.nuscenes_eval import evaluate_nuscenes, format_eval_table
 from app.modules.lidar_3d.nuscenes_pipeline import (
+    CAR_SIZE_FLOOR,
     NuScenesFrustumPipeline,
     NuScenesPipelineConfig,
     split_elongated_barrier_cluster,
@@ -598,6 +599,24 @@ class NuScenesPipelineTests(unittest.TestCase):
         self.assertEqual(len(veh_cands), 1)
         self.assertEqual(veh_cands[0].cls_type, "truck")
         self.assertGreaterEqual(float(veh_cands[0].box7[3]), 8.5)
+
+    def test_car_seen_only_from_behind_gets_a_full_size(self) -> None:
+        calib = _make_synthetic_calib(location="singapore-onenorth", ego_forward_xy=(0.0, 1.0))
+        cfg = NuScenesPipelineConfig()
+        pipe = NuScenesFrustumPipeline(PROJECT_ROOT, config=cfg)
+        for n in (10, 60):  # sparse and dense
+            # Lower 1.2 m of the rear face, 12 m ahead.
+            rear = _sample_box_points(0.0, 12.0, -1.2, 1.8, 0.2, 1.2, n=n)
+            points = np.vstack([_sample_ground_plane(1200), rear])
+            full = _sample_box_points(0.0, 14.2, -1.0, 1.9, 4.6, 1.64, n=400)
+            det = Det2D(
+                cls_type="car", box2d=_project_box2d(full[:, :3], calib.cameras["CAM_FRONT"]),
+                confidence=0.8, branch="seg",
+            )
+            cars = [c for c in pipe.extract_frame_candidates(points, calib, {"CAM_FRONT": [det]}) if c.cls_type == "car"]
+            self.assertEqual(len(cars), 1, n)
+            for got, prior, share in zip(cars[0].box7[3:6], cfg.class_priors["car"], CAR_SIZE_FLOOR):
+                self.assertGreaterEqual(float(got), prior * share - 1e-6)
 
     def test_lidar_first_dense_truck_covers_full_cab_and_detaches_pedestrian(self) -> None:
         from app.modules.lidar_3d.nuscenes_tracker import FrameCandidate3D, NuScenesGlobalTracker
