@@ -125,6 +125,15 @@
                 </div>
               </div>
 
+              <label id="vlmModeField" class="field hidden">
+                <span>VLM vehicle heading</span>
+                <select id="vlmModeSelect" name="vlm_mode" aria-describedby="vlmModeHint">
+                  <option value="direction">On: fix front/rear of cars, trucks, buses</option>
+                  <option value="off">Off: images stay on this machine</option>
+                </select>
+                <span id="vlmModeHint" class="hint">On sends image crops to the Gemini API (paid).</span>
+              </label>
+
               <div class="row-actions">
                 <button id="startJobBtn" class="btn btn-primary btn-lg" type="button" disabled>Start auto-labeling</button>
                 <button id="stopJobBtn" class="btn btn-danger-outline hidden" type="button">Stop</button>

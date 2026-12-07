@@ -120,6 +120,36 @@ class VirtualExpertTests(unittest.TestCase):
         ans, why = self._expert(flaky).ask("s0", CAM, CAR_AHEAD, "car")
         self.assertEqual((why, ans.view), ("ok", "rear"))
 
+    def test_api_errors_in_a_row_stop_the_run(self) -> None:
+        expert = self._expert(_FakeClient(ConnectionError("down")))
+        boxes = [[10.0 + i, 0, 0, 4.5, 1.9, 1.6, 0.0] for i in range(3)]
+        for box in boxes[:2]:
+            self.assertEqual(expert.ask("s0", CAM, box, "car"), (None, "API error"))
+        with self.assertRaisesRegex(ConfigurationError, "3 questions in a row .ConnectionError"):
+            expert.ask("s0", CAM, boxes[2], "car")
+
+    def test_transient_error_in_the_cache_is_asked_again(self) -> None:
+        self._expert(_FakeClient(_interaction())).ask("s0", CAM, CAR_AHEAD, "car")
+        key = next(iter(load_cache(self.cache)))
+        for error_type in ("batch_error", "status"):
+            self.cache.unlink()
+            append_cache(self.cache, {"key": key, "error_type": error_type, "error": "503 unavailable"})
+            self.assertIsNone(self._expert(None, mode="cache_only").ask("s0", CAM, CAR_AHEAD, "car")[0])
+            collect = self._expert(None, mode="collect")
+            collect.ask("s0", CAM, CAR_AHEAD, "car")
+            self.assertEqual(list(collect.pending), [key])
+            self.assertEqual(self._expert(_FakeClient(_interaction())).ask("s0", CAM, CAR_AHEAD, "car")[1], "ok")
+
+    def test_damaged_last_line_is_skipped_and_does_not_swallow_the_next_record(self) -> None:
+        good = {"key": "a", "answer": {"view_direction": "rear", "dimensions": None}}
+        append_cache(self.cache, good)
+        with self.cache.open("a", encoding="utf-8") as f:
+            f.write('{"key": "b", "ans')
+        append_cache(self.cache, {**good, "key": "c"})
+        with self.assertLogs("app.modules.lidar_3d.virtual_expert", "WARNING") as logs:
+            self.assertEqual(sorted(load_cache(self.cache)), ["a", "c"])
+        self.assertIn("line 2", logs.output[0])
+
     def test_bad_answer_is_retried_once_then_cached_as_an_error(self) -> None:
         client = _FakeClient(_interaction('{"view_direction": "diagonal"}'))
         ans, why = self._expert(client).ask("s0", CAM, CAR_AHEAD, "car")

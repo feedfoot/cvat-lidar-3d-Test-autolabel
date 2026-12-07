@@ -510,7 +510,7 @@ class NuScenesPipelineTests(unittest.TestCase):
             mock_pipe.config = NuScenesPipelineConfig()
             mock_pipe.extract_frame_candidates.return_value = []
 
-            def fake_refine(records):
+            def fake_refine(records, should_cancel=None):
                 events.append(("refine", len(records)))
                 return {f: [] for f, _c, _d in records}
 

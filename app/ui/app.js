@@ -245,6 +245,7 @@
       return;
     }
     hideAlert(notice);
+    show(el("vlmModeField"), (opt.parameters || []).some((p) => p.name === "vlm_mode"));
 
     const m = selectedModel();
     const local = m && state.modelsById[m.id];
@@ -267,6 +268,7 @@
     for (const p of (state.option && state.option.parameters) || []) {
       out[p.name] = p.default;
     }
+    if ("vlm_mode" in out) out.vlm_mode = el("vlmModeSelect").value;
     const m = selectedModel();
     if (m) out.model_id = m.id;
     return out;
@@ -275,6 +277,7 @@
   async function runPreflight() {
     const opt = state.option;
     if (!state.task || !opt || !opt.enabled) return;
+    const vlmMode = el("vlmModeSelect").value;
     try {
       const rep = await api("/api/jobs/preflight", {
         method: "POST",
@@ -285,13 +288,16 @@
           params: collectParams(),
         }),
       });
+      if (vlmMode !== el("vlmModeSelect").value) return; // changed meanwhile: a newer preflight is running
       const labels = rep.matched_labels || [];
       const summary = labels.length ? `Labels: ${labels.join(", ")}` : "";
       const ls = el("labelSummary");
       ls.textContent = summary;
       ls.title = summary;
       if (!rep.compatible) {
-        showAlert(el("capabilityNotice"), [rep.summary, ...(rep.warnings || [])].join(" "), "warn");
+        showAlert(el("capabilityNotice"), [...new Set([rep.summary, ...(rep.warnings || [])])].join(" "), "warn");
+      } else {
+        hideAlert(el("capabilityNotice"));
       }
     } catch (_) {
       // Preflight is informational; the run itself reports real errors.
@@ -896,6 +902,20 @@
   }
   el("downloadModelBtn").addEventListener("click", downloadSelectedModel);
   el("startJobBtn").addEventListener("click", startJob);
+  const VLM_MODE_KEY = "autolabel.vlmMode";
+  try {
+    if (window.localStorage.getItem(VLM_MODE_KEY) === "off") el("vlmModeSelect").value = "off";
+  } catch (_) {
+    // Storage blocked: the default applies.
+  }
+  el("vlmModeSelect").addEventListener("change", () => {
+    try {
+      window.localStorage.setItem(VLM_MODE_KEY, el("vlmModeSelect").value);
+    } catch (_) {
+      // Storage blocked: the choice lasts until the page closes.
+    }
+    runPreflight();
+  });
   el("stopJobBtn").addEventListener("click", stopJob);
   el("previewFrameSelect").addEventListener("change", loadPreviewFrame);
   el("previewDetails").addEventListener("toggle", () => {

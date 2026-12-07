@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import CancelledError, ConfigurationError
 from app.modules.lidar_3d.nuscenes_pipeline import NuScenesPipelineConfig
 from app.modules.lidar_3d.nuscenes_profile import NuScenesFrameCalib, make_T, wrap_angle
 from app.modules.lidar_3d.nuscenes_tracker import FrameCandidate3D, NuScenesGlobalTracker, vlm_hidden_size
@@ -118,6 +118,18 @@ class HeadingTests(unittest.TestCase):
             cal.T_lidar_to_global = None
         with self.assertRaisesRegex(ValueError, "no LiDAR pose"):
             _run(frames, "direction", _FakeExpert("rear", AXIS))
+
+    def test_cancel_stops_before_the_next_question(self) -> None:
+        frames = [(f, c, cands + [_cand([-15.0, 20.0 - 2.5 * f, -1.0, 4.6, 1.95, 1.65, 0.0])])
+                  for f, c, cands in _parked([AXIS] * 4)]
+        expert = _FakeExpert("rear", AXIS)
+        tracker = NuScenesGlobalTracker(NuScenesPipelineConfig(vlm_mode="direction"), expert=expert)
+        tracker.refine_sequence(frames)
+        self.assertEqual(len(expert.calls), 2)  # two cars, two questions
+        expert.calls.clear()
+        with self.assertRaises(CancelledError):
+            tracker.refine_sequence(frames, should_cancel=lambda: len(expert.calls) >= 1)
+        self.assertEqual(len(expert.calls), 1)
 
     def test_off_mode_never_asks_and_enabled_mode_needs_an_expert(self) -> None:
         self.assertNotIn("vlm_view", _run(_parked([AXIS] * 4), "off", None)[0].attributes)

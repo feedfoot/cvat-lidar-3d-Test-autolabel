@@ -97,13 +97,14 @@ class BatchTests(unittest.TestCase):
         pending = _pending(3)
         self.assertEqual(len(submit(client, pending, self.state, self.cache)), 1)
         self.assertEqual(submit(client, pending, self.state, self.cache), [])  # in flight: not sent twice
-        self.assertEqual(fetch(client, self.state, self.cache, pending), {"JOB_STATE_SUCCEEDED": 1})
+        self.assertEqual(fetch(client, self.state, self.cache), {"JOB_STATE_SUCCEEDED": 1})
         cache = load_cache(self.cache)
         self.assertEqual(sorted(cache), ["k0", "k1", "k2"])
         self.assertEqual(cache["k0"]["answer"]["view_direction"], "rear")
         self.assertEqual(cache["k2"]["error_type"], "missing_key")  # the bad answer is kept as an error
+        self.assertEqual(cache["k1"]["thinking_level"], "low")  # from the state file, not the pending requests
         self.assertEqual((cache["k1"]["via"], cache["k1"]["usage"]["thought_tokens"]), ("batch", 160))
-        self.assertEqual(fetch(client, self.state, self.cache, pending), {"fetched_before": 1})
+        self.assertEqual(fetch(client, self.state, self.cache), {"fetched_before": 1})
         self.assertEqual(len(submit(client, pending, self.state, self.cache)), 1)  # only the rejected answer again
         self.assertEqual([r["metadata"]["key"] for r in client.batches.created[1][1]], ["k2"])
 

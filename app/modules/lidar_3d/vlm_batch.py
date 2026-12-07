@@ -122,19 +122,19 @@ def submit(client: Any, pending: Dict[str, Dict[str, Any]], state_path: Path, ca
            limit: int | None = None) -> List[str]:
     """Create one batch job per chunk of ``to_send``; job names and their keys go to ``state_path``."""
     todo = to_send(pending, state_path, cache_path, limit)
-    models = {p["model"] for p in todo.values()}
-    if len(models) > 1:
-        raise ValueError(f"Pending requests mix models {sorted(models)}; one model per batch")
+    kinds = {(p["model"], p["generation_config"]["thinking_level"]) for p in todo.values()}
+    if len(kinds) > 1:
+        raise ValueError(f"Pending requests mix models or thinking levels {sorted(kinds)}; one of each per batch")
     state = _load_state(state_path)
     names: List[str] = []
     for keys in chunks(todo):
-        model = todo[keys[0]]["model"]
+        model, thinking = todo[keys[0]]["model"], todo[keys[0]]["generation_config"]["thinking_level"]
         job = client.batches.create(
             model=model,
             src=[to_inlined_request(k, todo[k]) for k in keys],
             config={"display_name": f"vlm-expert-{len(state['jobs']) + 1}"},
         )
-        state["jobs"].append({"name": job.name, "model": model, "keys": keys, "fetched": None,
+        state["jobs"].append({"name": job.name, "model": model, "thinking_level": thinking, "keys": keys, "fetched": None,
                               "created": datetime.now(timezone.utc).isoformat(timespec="seconds")})
         names.append(job.name)
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +160,7 @@ def _as_interaction(response: Any) -> SimpleNamespace:
     )
 
 
-def _records(job: Dict[str, Any], responses: Iterable[Any], thinking_of: Dict[str, str]) -> List[Dict[str, Any]]:
+def _records(job: Dict[str, Any], responses: Iterable[Any]) -> List[Dict[str, Any]]:
     responses = list(responses)
     if len(responses) != len(job["keys"]):
         raise ValueError(f"Batch {job['name']}: {len(responses)} responses for {len(job['keys'])} requests")
@@ -169,20 +169,20 @@ def _records(job: Dict[str, Any], responses: Iterable[Any], thinking_of: Dict[st
     for pos, item in enumerate(responses):
         meta = getattr(item, "metadata", None) or {}
         key = meta.get("key") or job["keys"][pos]  # metadata is echoed back; position is the fallback
-        if key not in thinking_of:
+        if key not in job["keys"]:
             raise ValueError(f"Batch {job['name']}: response for unknown key {key!r}")
         err = getattr(item, "error", None)
         result = ({"error_type": "batch_error", "error": str(err)} if err is not None
                   else parse_response(_as_interaction(item.response)))
-        out.append({"key": key, "model": job["model"], "thinking_level": thinking_of[key], "at": at,
+        out.append({"key": key, "model": job["model"], "thinking_level": job["thinking_level"], "at": at,
                     "via": "batch", **result})
     return out
 
 
-def fetch(client: Any, state_path: Path, cache_path: Path, pending: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
-    """Write the answers of finished jobs to the cache; count jobs by state."""
+def fetch(client: Any, state_path: Path, cache_path: Path) -> Dict[str, int]:
+    """Write the answers of finished jobs to the cache; count jobs by state. Needs only the state file: a later
+    ``collect`` run may have replaced the pending requests."""
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    thinking_of = {k: p["generation_config"]["thinking_level"] for k, p in pending.items()}
     counts: Dict[str, int] = {}
     for job in state["jobs"]:
         if job.get("fetched"):
@@ -194,7 +194,7 @@ def fetch(client: Any, state_path: Path, cache_path: Path, pending: Dict[str, Di
         if st not in DONE_STATES:
             continue
         if st == "JOB_STATE_SUCCEEDED":
-            for rec in _records(job, remote.dest.inlined_responses, thinking_of):
+            for rec in _records(job, remote.dest.inlined_responses):
                 append_cache(cache_path, rec)
         job["fetched"] = st
         state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")

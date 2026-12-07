@@ -320,7 +320,7 @@ def create_app(container: Optional[PlatformContainer] = None) -> FastAPI:
         return {"model_id": model_id, "deleted": deleted}
 
     @app.post("/api/jobs/preflight")
-    async def preflight_job(req: PreflightRequest) -> Dict[str, Any]:
+    def preflight_job(req: PreflightRequest) -> Dict[str, Any]:  # not async: it may call the Gemini API
         meta = ctx.task_cache.get(req.task_id)
         if meta is None:
             raise HTTPException(status_code=404, detail=f"Inspect task {req.task_id} before preflight.")

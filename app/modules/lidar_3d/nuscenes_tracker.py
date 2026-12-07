@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import CancelledError, ConfigurationError
 from app.modules.lidar_3d.nuscenes_profile import NuScenesFrameCalib, wrap_angle
 from app.modules.lidar_3d.pose_frustum_runner import (
     CuboidPrediction3D,
@@ -1178,8 +1178,12 @@ class NuScenesGlobalTracker:
     def refine_sequence(
         self,
         frame_records: List[Tuple[int, NuScenesFrameCalib, List[FrameCandidate3D]]],
+        should_cancel: Optional[Callable[[], bool]] = None,
     ) -> Dict[int, List[CuboidPrediction3D]]:
-        """Refine all frames of a scene jointly: tracking, RTS, yaw lock, gap fill, and strict NMS."""
+        """Refine all frames of a scene jointly: tracking, RTS, yaw lock, gap fill, and strict NMS.
+
+        ``should_cancel`` is checked before each track, because a track may ask the VLM (seconds, paid).
+        """
         if not frame_records:
             return {}
 
@@ -1187,6 +1191,8 @@ class NuScenesGlobalTracker:
         if self.static_first:
             tracks = self._stitch_static_tracks(tracks)
         for tr in tracks:
+            if should_cancel is not None and should_cancel():
+                raise CancelledError("3D tracking cancelled by user.")
             self._refine_single_track(tr, frame_records)
 
         # T4a: Deduplicate tracks overlapping on >= 50% of co-visible frames

@@ -34,8 +34,8 @@ def main() -> int:
     if args.action == "salvage":
         print(f"View-only answers: {salvage_views(PIPELINE_CACHE_PATH)}")
         return 0
-    pending = load_pending(PENDING_PATH)
     if args.action != "fetch":
+        pending = load_pending(PENDING_PATH)
         todo = to_send(pending, STATE_PATH, PIPELINE_CACHE_PATH, args.limit)
         print(f"{len(pending)} queued, {len(todo)} to send in {len(chunks(todo))} batch job(s)")
     if args.action == "plan":
@@ -47,7 +47,7 @@ def main() -> int:
         names = submit(client, pending, STATE_PATH, PIPELINE_CACHE_PATH, limit=args.limit)
         print(f"Submitted {len(names)} job(s); state in {STATE_PATH}")
     else:
-        print(f"Jobs by state: {fetch(client, STATE_PATH, PIPELINE_CACHE_PATH, pending)}")
+        print(f"Jobs by state: {fetch(client, STATE_PATH, PIPELINE_CACHE_PATH)}")
     return 0
 
 

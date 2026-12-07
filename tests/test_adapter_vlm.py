@@ -37,9 +37,9 @@ class AdapterVlmTests(unittest.TestCase):
         self.adapter = adapter_mod.Lidar3DDetectionAdapter()
         self.mgr = LocalModelManager(load_settings(root_dir=PROJECT_ROOT))
 
-    def _run(self, tokens, tracker):
+    def _run(self, tokens, tracker, stats=None):
         """predict_sequence on two frames; returns the arguments make_expert got."""
-        expert = SimpleNamespace(stats={})
+        expert = SimpleNamespace(stats=stats or {})
         pipe = MagicMock(config=NuScenesPipelineConfig(), expert=expert)
         pipe.extract_frame_candidates.return_value = []
 
@@ -76,6 +76,13 @@ class AdapterVlmTests(unittest.TestCase):
         self.assertGreater(load("tok-b", "CAM_FRONT").mean(), 150)
         with self.assertRaisesRegex(ConfigurationError, "a.pcd has no readable CAM_BACK"):
             load("tok-a", "CAM_BACK")
+
+    def test_unanswered_questions_fail_the_run(self) -> None:
+        self._write_images()
+        tracker = MagicMock()
+        tracker.return_value.refine_sequence.return_value = {}
+        with self.assertRaisesRegex(ConfigurationError, "2 question.s. got no answer"):
+            self._run(["tok-a", "tok-b"], tracker, stats={"answered": 5, "api_error": 2})
 
     def test_missing_or_repeated_sample_token_fails_naming_the_frame(self) -> None:
         self._write_images()

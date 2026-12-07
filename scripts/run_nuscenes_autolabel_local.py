@@ -31,6 +31,8 @@ def main() -> int:
     parser.add_argument("--confidence", type=float, default=0.0)
     parser.add_argument("--merge-mode", default="safe_append")
     parser.add_argument("--output-mode", default="tracks")
+    parser.add_argument("--vlm-mode", default="direction", choices=["off", "direction"],
+                        help="direction: ask the Gemini API (paid) for vehicle headings, as Auto Label does")
     parser.add_argument("--timeout", type=float, default=1800.0)
     args = parser.parse_args()
 
@@ -67,6 +69,7 @@ def main() -> int:
                 "params": {
                     "output_mode": args.output_mode,
                     "confidence": args.confidence,
+                    "vlm_mode": args.vlm_mode,
                 },
             },
         )

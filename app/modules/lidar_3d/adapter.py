@@ -734,9 +734,17 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             )
 
         if pipeline.config.enable_sequence_tracking and frame_records:
-            refined_map = NuScenesGlobalTracker(pipeline.config, expert=pipeline.expert).refine_sequence(frame_records)
+            refined_map = NuScenesGlobalTracker(pipeline.config, expert=pipeline.expert).refine_sequence(
+                frame_records, should_cancel=should_cancel
+            )
             if pipeline.config.vlm_mode != "off":
-                logger.info("VLM vehicle heading: %s", pipeline.expert.stats)
+                stats = pipeline.expert.stats
+                logger.info("VLM vehicle heading: %s", stats)
+                if stats.get("api_error"):
+                    raise ConfigurationError(
+                        f"VLM Vehicle Heading: {stats['api_error']} question(s) got no answer from the Gemini API. "
+                        "Run again (answers already received are cached) or set it to 'off'."
+                    )
         else:
             path_map = dict(frames)
             refined_map = {

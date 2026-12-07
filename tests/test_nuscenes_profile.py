@@ -342,6 +342,7 @@ class TestNuScenesProfile(unittest.TestCase):
                         "params": {
                             "output_mode": "shapes",
                             "confidence": 0.30,
+                            "vlm_mode": "off",  # the default would call the paid Gemini API
                         },
                     },
                 ).json()

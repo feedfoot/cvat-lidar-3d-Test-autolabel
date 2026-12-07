@@ -179,7 +179,14 @@ def load_cache(path: Path) -> Dict[str, Dict[str, Any]]:
     if not path.is_file():
         return cache
     with path.open(encoding="utf-8") as f:
-        for rec in (json.loads(line) for line in f if line.strip()):
+        for lineno, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:  # cut by a crash or a full disk: that question is asked again
+                logger.warning("VLM cache %s: line %d is damaged, skipped", path, lineno)
+                continue
             if "answer" in rec or "answer" not in cache.get(rec["key"], {}):
                 cache[rec["key"]] = rec
     return cache
@@ -187,8 +194,12 @@ def load_cache(path: Path) -> Dict[str, Dict[str, Any]]:
 
 def append_cache(path: Path, record: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    with path.open("ab+") as f:
+        if f.seek(0, os.SEEK_END) > 0:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":  # a cut last line must not swallow this record
+                f.write(b"\n")
+        f.write((json.dumps(record) + "\n").encode("utf-8"))
 
 
 def request_params(category: str, jpeg: bytes, model: str, thinking: str) -> Dict[str, Any]:
@@ -281,6 +292,10 @@ VLM_MODES = ("off", "direction", "direction_size")
 EXPERT_MODES = ("live", "collect", "cache_only")
 PIPELINE_CACHE_PATH = PROJECT_ROOT / "workspaces" / "vlm_cache" / "pipeline.jsonl"
 JPEG_QUALITY = 90
+API_TIMEOUT_MS = 60_000  # per attempt; the SDK default is no timeout
+API_ATTEMPTS = 2  # SDK retries on 429 / 5xx, on top of the one retry in VirtualExpert._call
+MAX_API_ERRORS_IN_A_ROW = 3
+TRANSIENT_ERRORS = ("batch_error", "status")  # cached, but asked again: the model gave no answer to keep
 
 ImageLoader = Callable[[str, str], np.ndarray]
 
@@ -313,7 +328,8 @@ class VirtualExpert:
     """Asks the VLM about one object at a time, with a jsonl cache shared by every run.
 
     Modes:
-    - ``live``: a cache miss calls the API (one retry); an API error twice gives no answer and is not cached.
+    - ``live``: a cache miss calls the API (one retry); an API error twice gives no answer and is not cached,
+      and MAX_API_ERRORS_IN_A_ROW of them raise ConfigurationError (no key, no quota, no network).
     - ``collect``: a cache miss is queued in ``pending`` for the Batch API and gives no answer.
     - ``cache_only``: a cache miss gives no answer.
     With ``need_size``, a cached view-only answer counts as a miss in ``live`` and ``collect``.
@@ -335,6 +351,7 @@ class VirtualExpert:
         self.cache = load_cache(cache_path)
         self.pending: Dict[str, Dict[str, Any]] = {}
         self.stats: Dict[str, int] = {}
+        self._errors_in_a_row = 0
 
     def _count(self, outcome: str) -> None:
         self.stats[outcome] = self.stats.get(outcome, 0) + 1
@@ -353,7 +370,14 @@ class VirtualExpert:
         if result is None:
             self._count("api_error")
             logger.warning("Virtual expert: API call failed twice (%s)", type(last_exc).__name__)
+            self._errors_in_a_row += 1
+            if self._errors_in_a_row >= MAX_API_ERRORS_IN_A_ROW:
+                raise ConfigurationError(
+                    f"Gemini API failed for {self._errors_in_a_row} questions in a row "
+                    f"({type(last_exc).__name__}, code {getattr(last_exc, 'code', '?')}); stopped asking"
+                )
             return None
+        self._errors_in_a_row = 0
         record = {"key": key, "model": self.model, "thinking_level": self.thinking,
                   "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **result}
         self.cache[key] = record
@@ -375,6 +399,8 @@ class VirtualExpert:
         if (self.need_size and self.mode != "cache_only" and record is not None
                 and "answer" in record and record["answer"]["dimensions"] is None):
             record = None  # view-only: ask again for the size
+        if self.mode != "cache_only" and record is not None and record.get("error_type") in TRANSIENT_ERRORS:
+            record = None
         if record is not None:
             self._count("cache_hit")
         elif self.mode == "cache_only":
@@ -424,7 +450,8 @@ def make_expert(vlm_mode: str, expert_mode: str, image_loader: ImageLoader, *, c
     if expert_mode == "live" and client is None:
         from google import genai
 
-        client = genai.Client(api_key=api_key())
+        client = genai.Client(api_key=api_key(), http_options={
+            "timeout": API_TIMEOUT_MS, "retry_options": {"attempts": API_ATTEMPTS}})
         try:
             client.models.get(model=VLM_MODEL)
         except Exception as exc:  # the SDK raises several error types; the message may echo request details
