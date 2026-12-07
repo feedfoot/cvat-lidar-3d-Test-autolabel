@@ -39,8 +39,11 @@ from app.modules.lidar_3d.pose_frustum_runner import (
 from app.modules.lidar_3d.ego_motion import bev_keypoints, estimate_sequence_poses
 from app.modules.lidar_3d.sequence_postprocess import postprocess_sequence
 from app.modules.lidar_3d.qc_rules import cvat_cuboid_to_box7, size_clamp_status
+from app.modules.lidar_3d.virtual_expert import make_expert
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_VLM_MODE = "direction"  # passed gate G2 on nuScenes val (docs/AUTOEXPERT_PLAN.md)
 
 _CLASS_SYNONYMS: Dict[str, List[str]] = {
     "car": ["car", "vehicle", "automobile", "sedan", "suv", "van", "truck"],
@@ -183,6 +186,18 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
                 "order + nose side against the camera ray (8 directions) when far."
             ),
             when_to_use="Try simplified for far or sparse pedestrians; compare the 180-degree flip rate of both.",
+        ),
+        ParameterSpec(
+            name="vlm_mode",
+            label="VLM Vehicle Heading",
+            type="select",
+            default=DEFAULT_VLM_MODE,
+            options=["off", "direction"],
+            description=(
+                "direction: asks Gemini once per car / truck / bus track which side the camera sees, to fix "
+                "front/rear flips. Sends image crops to the Gemini API (paid, needs GEMINI_API_KEY); answers are cached."
+            ),
+            when_to_use="Keep 'direction' for sequences; use 'off' when images must not leave this machine or there is no API key.",
         ),
         ParameterSpec(
             name="enable_anti_flip",
@@ -347,6 +362,11 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
                 if (m := _resolve_3d_label(cls_name, task_meta.labels)) is not None
             }
         )
+        try:
+            make_expert(self._vlm_mode(params), "live", self._image_loader({}))
+        except ConfigurationError as exc:
+            msg = f"VLM Vehicle Heading: {exc}. Fix it or set it to 'off'."
+            return PreflightReport(compatible=False, matched_labels=matched, warnings=[msg], summary=msg)
         warnings: List[str] = []
         if not matched:
             warnings.append(
@@ -467,10 +487,26 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             global_confidence_floor=confidence,
         )
 
+    @staticmethod
+    def _vlm_mode(params: Dict[str, Any]) -> str:
+        return str(params.get("vlm_mode") or DEFAULT_VLM_MODE)
+
+    def _image_loader(self, path_by_token: Dict[str, Path]) -> Callable[[str, str], np.ndarray]:
+        """Camera image of a frame by sample token, for the virtual expert."""
+
+        def load(sample_token: str, camera: str) -> np.ndarray:
+            image = self._collect_nuscenes_camera_images(path_by_token[sample_token]).get(camera)
+            if image is None:
+                raise ConfigurationError(f"Frame {path_by_token[sample_token].name} has no readable {camera} image.")
+            return image
+
+        return load
+
     def _build_nuscenes_pipeline(
         self,
         params: Dict[str, Any],
         local_models: LocalModelManager,
+        path_by_token: Dict[str, Path],
     ) -> Tuple[NuScenesDetector2D, NuScenesFrustumPipeline]:
         project_root = local_models.settings.project_root
         cfg = load_tuned_config()
@@ -490,7 +526,9 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             local_models=local_models,
             enable_pose=cfg.enable_pose_branch,
         )
-        pipeline = NuScenesFrustumPipeline(project_root, config=cfg)
+        cfg.vlm_mode = self._vlm_mode(params)
+        expert = make_expert(cfg.vlm_mode, "live", self._image_loader(path_by_token))
+        pipeline = NuScenesFrustumPipeline(project_root, config=cfg, expert=expert)
         return det2d, pipeline
 
     def _predictions_to_shapes(
@@ -594,7 +632,8 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
         if self._has_explicit_worker_override() or not self._use_builtin_pose_frustum:
             return self._run_isolated_worker_frame(frame_idx, image_path, task_meta, params)
 
-        nusc_bundle = self._build_nuscenes_pipeline(params, local_models)
+        # The VLM is asked per track; a single frame has none.
+        nusc_bundle = self._build_nuscenes_pipeline({**params, "vlm_mode": "off"}, local_models, {})
         preds = self._predict_nuscenes_frame(
             frame_idx, image_path, task_meta, params, local_models, nusc_bundle
         )
@@ -626,7 +665,8 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             return all_recs
 
         output_mode = str(params.get("output_mode") or "tracks")
-        det2d, pipeline = nusc_bundle = self._build_nuscenes_pipeline(params, local_models)
+        path_by_token: Dict[str, Path] = {}  # filled frame by frame, read when the tracker asks the VLM
+        det2d, pipeline = nusc_bundle = self._build_nuscenes_pipeline(params, local_models, path_by_token)
         pipeline.reset()
 
         all_shape_recs: List[IRRecord] = []
@@ -653,6 +693,14 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             cam_images = self._collect_nuscenes_camera_images(fpath)
             self._require_full_frame(fidx, fpath, calib, cam_images)
             assert calib is not None
+            if pipeline.config.vlm_mode != "off":
+                # The token names the frame in the VLM cache: an empty or repeated one would reuse a wrong answer.
+                if calib.sample_token in ("", "unknown") or calib.sample_token in path_by_token:
+                    raise ConfigurationError(
+                        f"Frame {fidx} ({fpath.name}) has no unique nuScenes sample token "
+                        f"({calib.sample_token!r}), needed by VLM Vehicle Heading. Set it to 'off' for this task."
+                    )
+                path_by_token[calib.sample_token] = fpath
 
             dets_by_cam = {cn: det2d.detect_image(im) for cn, im in cam_images.items()}
             cands = pipeline.extract_frame_candidates(
@@ -686,7 +734,9 @@ class Lidar3DDetectionAdapter(ModuleAdapter):
             )
 
         if pipeline.config.enable_sequence_tracking and frame_records:
-            refined_map = NuScenesGlobalTracker(pipeline.config).refine_sequence(frame_records)
+            refined_map = NuScenesGlobalTracker(pipeline.config, expert=pipeline.expert).refine_sequence(frame_records)
+            if pipeline.config.vlm_mode != "off":
+                logger.info("VLM vehicle heading: %s", pipeline.expert.stats)
         else:
             path_map = dict(frames)
             refined_map = {
