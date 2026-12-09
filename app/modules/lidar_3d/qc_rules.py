@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 import numpy as np
 
-from app.modules.lidar_3d.nuscenes_tracker import bev_oriented_overlap
+from app.modules.lidar_3d.tools.boxes import bev_oriented_overlap
 
 Box7 = Tuple[float, float, float, float, float, float, float]  # cx, cy, cz, l, w, h, yaw
 
@@ -76,7 +76,7 @@ _PRIOR_BOUNDS: Dict[str, Tuple[float, float]] = {
     "barrier": (0.60, 1.60),
 }
 
-# Explicit (l, w, h) clamp ranges used by the camera/LiDAR pose-frustum runner.
+# Explicit (l, w, h) clamp ranges for cuboid review (QC).
 _RUNNER_CLAMPS: Dict[str, Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = {
     "bus": ((8.5, 14.5), (2.2, 3.2), (2.5, 4.0)),
     "truck": ((5.2, 12.0), (1.9, 3.1), (2.1, 3.8)),

@@ -16,7 +16,7 @@ from app.cvat.task_service import TaskMetadata
 from app.modules.base_adapter import AdapterCapability, ModuleAdapter
 
 _METHOD_LABELS: Dict[AnnotationMethod, str] = {
-    AnnotationMethod.DETECTION_3D: "3D Object Detection / Cuboids (Pose-Frustum-3D / LiDAR)",
+    AnnotationMethod.DETECTION_3D: "3D Object Detection / Cuboids (AutoExpert / LiDAR + cameras)",
     AnnotationMethod.SEGMENTATION_3D: "3D Point Cloud Segmentation (LiDAR)",
 }
 

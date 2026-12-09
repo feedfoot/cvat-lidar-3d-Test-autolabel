@@ -279,6 +279,13 @@ class CVATClient:
                 next_url = next_url[len(self.host) :]
         return results
 
+    def list_task_ids(self, project_id: int) -> List[int]:
+        """Ids of the newest tasks of a project (first page, newest first)."""
+        resp = self._request("GET", "/api/tasks", params={"project_id": project_id, "sort": "-id", "page_size": 100})
+        payload = resp.json()
+        rows = payload if isinstance(payload, list) else payload.get("results") or []
+        return [int(r["id"]) for r in rows]
+
     def get_task_labels(self, task_id: int) -> List[Dict[str, Any]]:
         """Retrieve all task labels (including sublabels & attributes) with pagination."""
         return self._get_paginated_labels(f"/api/labels?task_id={task_id}&page_size=500")

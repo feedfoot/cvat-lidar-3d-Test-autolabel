@@ -1,5 +1,5 @@
-"""3D Point Cloud / LiDAR detection adapter via isolated subprocess worker."""
+"""3D LiDAR pre-labelling with AutoExpert (auto3D) and the review tools."""
 
-from app.modules.lidar_3d.adapter import Lidar3DDetectionAdapter
+from app.modules.lidar_3d.autoexpert_adapter import AutoExpertAdapter
 
-__all__ = ["Lidar3DDetectionAdapter"]
+__all__ = ["AutoExpertAdapter"]

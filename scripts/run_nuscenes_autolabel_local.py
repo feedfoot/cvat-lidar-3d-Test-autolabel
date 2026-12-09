@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Pose-Frustum-3D (nuScenes profile) against a local CVAT 3D task and upload cuboids."""
+"""Run AutoExpert (nuScenes) against a local CVAT 3D task and upload cuboids."""
 
 from __future__ import annotations
 
@@ -14,9 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-os.environ.setdefault("YOLO_CONFIG_DIR", str(PROJECT_ROOT / ".ultralytics"))
 
 from fastapi.testclient import TestClient
 
@@ -28,12 +26,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Auto-label a prepared nuScenes CVAT 3D task.")
     parser.add_argument("--scene", default="scene-0061")
     parser.add_argument("--out-dir", type=Path, default=PROJECT_ROOT / "datasets" / "nuscenes_cvat")
-    parser.add_argument("--confidence", type=float, default=0.0)
+    parser.add_argument("--confidence", type=float, default=0.3, help="AutoExpert min_score")
     parser.add_argument("--merge-mode", default="safe_append")
-    parser.add_argument("--output-mode", default="tracks")
-    parser.add_argument("--vlm-mode", default="direction", choices=["off", "direction"],
-                        help="direction: ask the Gemini API (paid) for vehicle headings, as Auto Label does")
-    parser.add_argument("--timeout", type=float, default=1800.0)
+    parser.add_argument("--timeout", type=float, default=6 * 3600.0)
     args = parser.parse_args()
 
     manifest_path = args.out_dir / args.scene / "manifest.json"
@@ -53,8 +48,8 @@ def main() -> int:
             raise RuntimeError(f"Inspect failed HTTP {ins_resp.status_code}: {ins_resp.text}")
         ins = ins_resp.json()
         assert ins["task"]["data_type"] == "3d_pointcloud", f"Unexpected data_type: {ins['task']['data_type']}"
-        det3d = next((o for o in ins["capabilities"]["options"] if o["module_id"] == "det_lidar_3d"), None)
-        assert det3d and det3d["enabled"], f"det_lidar_3d disabled: {det3d}"
+        det3d = next((o for o in ins["capabilities"]["options"] if o["module_id"] == "autoexpert_3d"), None)
+        assert det3d and det3d["enabled"], f"autoexpert_3d disabled: {det3d}"
         print(
             f"Inspected Task #{task_id}: {ins['task']['task_name']} | "
             f"frames={len(ins['task']['active_frames'])} | labels={len(ins['task']['labels'])}"
@@ -64,13 +59,9 @@ def main() -> int:
             "/api/jobs",
             json={
                 "task_id": int(task_id),
-                "module_id": "det_lidar_3d",
+                "module_id": "autoexpert_3d",
                 "backend_type": "local",
-                "params": {
-                    "output_mode": args.output_mode,
-                    "confidence": args.confidence,
-                    "vlm_mode": args.vlm_mode,
-                },
+                "params": {"min_score": args.confidence},
             },
         )
         if job_resp.status_code != 200:

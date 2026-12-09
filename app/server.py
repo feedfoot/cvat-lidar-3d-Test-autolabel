@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -27,6 +29,7 @@ from app.cvat.task_service import TaskMetadata, TaskService
 from app.modules.base_adapter import ModuleAdapter
 from app.modules.lidar_3d.tools.pointcloud_cache import PointCloudCache
 from app.modules.registry import CapabilityRegistry
+from app.pipeline.auto_prelabel import SIGNATURE_HEADER, AutoPrelabeler, verify_signature
 from app.pipeline.job_runner import JobRunner
 from app.pipeline.qc_service import run_job_qc
 from app.pipeline.review_log import ReviewLogStore, summarize
@@ -94,7 +97,7 @@ def default_adapters() -> List[ModuleAdapter]:
     """Build registered 3D module adapters."""
     adapters: List[ModuleAdapter] = []
     for mod_path, cls_name in (
-        ("app.modules.lidar_3d.adapter", "Lidar3DDetectionAdapter"),
+        ("app.modules.lidar_3d.autoexpert_adapter", "AutoExpertAdapter"),
     ):
         try:
             module = __import__(mod_path, fromlist=[cls_name])
@@ -142,6 +145,10 @@ class PlatformContainer:
             local_models=self.local_models,
             cvat_client_factory=make_cvat_client,
         )
+        self.auto_prelabeler = AutoPrelabeler(self.job_runner, make_cvat_client)
+        watch_project = os.environ.get("AUTOEXPERT_WATCH_PROJECT_ID")
+        if watch_project:
+            self.auto_prelabeler.watch_project(int(watch_project))
 
     def refresh_settings(self, new_settings: AppSettings) -> None:
         self.settings = new_settings
@@ -382,6 +389,26 @@ def create_app(container: Optional[PlatformContainer] = None) -> FastAPI:
             "validation_report": report.model_dump(),
             "receipt": receipt.model_dump(),
         }
+
+    @app.post("/api/webhooks/cvat")
+    async def cvat_webhook(request: Request) -> Dict[str, Any]:
+        """CVAT webhook (events: create:task), signed with CVAT_WEBHOOK_SECRET: pre-labels new 3D tasks."""
+        secret = os.environ.get("CVAT_WEBHOOK_SECRET", "")
+        if not secret:
+            raise HTTPException(status_code=503, detail="CVAT_WEBHOOK_SECRET is not set; webhooks are refused.")
+        body = await request.body()
+        if not verify_signature(secret, body, request.headers.get(SIGNATURE_HEADER)):
+            raise HTTPException(status_code=401, detail="Bad webhook signature.")
+        try:
+            payload = json.loads(body)
+            task_id = ctx.auto_prelabeler.on_event(payload)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Bad webhook payload: {exc}") from exc
+        return {"accepted": task_id is not None, "task_id": task_id}
+
+    @app.get("/api/webhooks/cvat/status")
+    async def cvat_webhook_status() -> Dict[str, Any]:
+        return {str(k): v for k, v in ctx.auto_prelabeler.status.items()}
 
     @app.post("/api/jobs/{job_id}/rollback")
     async def rollback_job(job_id: str) -> Dict[str, Any]:

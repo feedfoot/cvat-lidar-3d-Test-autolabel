@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 CVAT_POINTS_LEN = 16
@@ -83,3 +84,53 @@ def bottom_centre(box9: Sequence[float]) -> np.ndarray:
     """Centre of the box's bottom face in the LiDAR frame (follows pitch and roll)."""
     centre = np.asarray(box9[:3], dtype=np.float64)
     return centre - box_rotation(box9) @ np.array([0.0, 0.0, float(box9[5]) / 2.0])
+
+
+def box_corners_3d(box7: Sequence[float]) -> np.ndarray:
+    cx, cy, cz, l, w, h, yaw = [float(v) for v in box7[:7]]
+    hl, hw, hh = 0.5 * l, 0.5 * w, 0.5 * h
+    local = np.array(
+        [
+            [hl, hw, -hh],
+            [hl, -hw, -hh],
+            [-hl, -hw, -hh],
+            [-hl, hw, -hh],
+            [hl, hw, hh],
+            [hl, -hw, hh],
+            [-hl, -hw, hh],
+            [-hl, hw, hh],
+        ],
+        dtype=np.float64,
+    )
+    c, s = math.cos(yaw), math.sin(yaw)
+    R = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return (local @ R.T) + np.array([cx, cy, cz], dtype=np.float64)
+
+
+def bev_oriented_overlap(b1: Sequence[float], b2: Sequence[float]) -> Tuple[float, float]:
+    """Compute oriented BEV `(IoU, IoS)` where `IoS = inter_area / min(area1, area2)`."""
+    dx = float(b1[0]) - float(b2[0])
+    dy = float(b1[1]) - float(b2[1])
+    max_r = 0.5 * (
+        math.hypot(float(b1[3]), float(b1[4])) + math.hypot(float(b2[3]), float(b2[4]))
+    )
+    if math.hypot(dx, dy) > max_r + 1e-4:
+        return 0.0, 0.0
+
+    r1 = ((float(b1[0]), float(b1[1])), (float(b1[3]), float(b1[4])), math.degrees(float(b1[6])))
+    r2 = ((float(b2[0]), float(b2[1])), (float(b2[3]), float(b2[4])), math.degrees(float(b2[6])))
+    inter_area = 0.0
+    try:
+        res_type, inter_pts = cv2.rotatedRectangleIntersection(r1, r2)
+        if res_type != cv2.INTERSECT_NONE and inter_pts is not None and len(inter_pts) >= 3:
+            inter_area = float(cv2.contourArea(cv2.convexHull(inter_pts)))
+    except Exception:
+        inter_area = 0.0
+
+    if inter_area <= 0.0:
+        return 0.0, 0.0
+    a1 = max(1e-6, float(b1[3]) * float(b1[4]))
+    a2 = max(1e-6, float(b2[3]) * float(b2[4]))
+    iou = float(inter_area / max(1e-6, a1 + a2 - inter_area))
+    ios = float(inter_area / min(a1, a2))
+    return iou, ios

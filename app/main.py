@@ -7,7 +7,6 @@ import logging
 import os
 import sys
 
-os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 

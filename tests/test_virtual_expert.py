@@ -12,7 +12,6 @@ from unittest import mock
 import numpy as np
 
 from app.core.exceptions import ConfigurationError
-from app.modules.lidar_3d.nuscenes_pipeline import NuScenesFrustumPipeline, NuScenesPipelineConfig
 
 from app.modules.lidar_3d.nuscenes_profile import NuScenesCameraCalib
 from app.modules.lidar_3d.virtual_expert import (
@@ -200,11 +199,9 @@ class PreflightTests(unittest.TestCase):
                 make_expert("direction", "live", _image)
         self.assertNotIn("secret-value-123", str(ctx.exception))
 
-    def test_cache_only_needs_no_client_and_pipeline_needs_an_expert(self) -> None:
+    def test_cache_only_needs_no_client(self) -> None:
         cache = Path(tempfile.mkdtemp()) / "c.jsonl"
         self.assertEqual(make_expert("direction", "cache_only", _image, cache_path=cache).mode, "cache_only")
-        with self.assertRaises(ConfigurationError):
-            NuScenesFrustumPipeline(".", config=NuScenesPipelineConfig(vlm_mode="direction"))
 
 
 if __name__ == "__main__":

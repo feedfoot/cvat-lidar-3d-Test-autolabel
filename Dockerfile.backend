@@ -6,9 +6,7 @@ ARG TORCH_INDEX_URL=""
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    YOLO_AUTOINSTALL=false \
     PYTORCH_ENABLE_MPS_FALLBACK=1 \
-    YOLO_CONFIG_DIR=/tmp/.ultralytics \
     AUTOLABEL_HOST=0.0.0.0 \
     AUTOLABEL_PORT=8766
 
@@ -36,16 +34,13 @@ RUN python -m pip install --upgrade pip setuptools wheel && \
         pip install --no-cache-dir --index-url "https://download.pytorch.org/whl/cpu" torch torchvision; \
     fi && \
     pip install --no-cache-dir "opencv-python-headless>=4.8.0" && \
-    grep -vE '^(lap|opencv-python)\b' /app/requirements.txt > /tmp/requirements-docker.txt && \
+    grep -vE '^opencv-python\b' /app/requirements.txt > /tmp/requirements-docker.txt && \
     pip install --no-cache-dir -r /tmp/requirements-docker.txt && \
-    rm -f /tmp/requirements-docker.txt && \
-    (pip install --no-cache-dir --only-binary=:all: "lap>=0.5.12" || true) && \
-    (pip install --no-cache-dir --no-deps https://github.com/ultralytics/CLIP/archive/refs/heads/main.zip || true)
+    rm -f /tmp/requirements-docker.txt
 
 COPY app /app/app
-COPY pose_frustum /app/pose_frustum
 
-RUN mkdir -p /app/weights /app/workspaces /tmp/.ultralytics
+RUN mkdir -p /app/weights /app/workspaces
 
 EXPOSE 8766
 

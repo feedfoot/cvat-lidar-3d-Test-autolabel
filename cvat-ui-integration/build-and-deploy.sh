@@ -93,7 +93,7 @@ while [ "$#" -gt 0 ]; do
       APPLY_VF=1
       ;;
     --dev)
-      # The sidecar runs this checkout's app/ and pose_frustum/ (mounted), so its image is not rebuilt.
+      # The sidecar runs this checkout's app/ (mounted), so its image is not rebuilt.
       USE_DEV=1
       BUILD_BACKEND=0
       ;;
@@ -113,7 +113,7 @@ Options:
   --no-glass          Build without the Liquid Glass theme (users can also open ?glass=off)
   --no-review-tools   Build without the review tools (best-view camera pop-up, review timing log)
   --no-vf-tools       Build without the VinFast-style annotation tools (src/vf-tools + vf-tools.patch)
-  --dev               Run the cvat_autolabel sidecar from this checkout: mounts app/ and pose_frustum/
+  --dev               Run the cvat_autolabel sidecar from this checkout: mounts app/
                       (docker-compose.autolabel.dev.yml) and skips the backend image build.
                       After editing Python: docker restart cvat_autolabel
                       Typical use: ./build-and-deploy.sh --backend-only --dev
@@ -337,19 +337,6 @@ fi
 
 if [ "$USE_DEV" -eq 1 ]; then
   COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.autolabel.dev.yml")
-fi
-
-POSE_FRUSTUM_HOST_DIR="${AUTOLABEL_POSE_FRUSTUM_HOST_DIR:-}"
-if [ -z "$POSE_FRUSTUM_HOST_DIR" ] && [ ! -f "$AUTOLABEL_ROOT/pose_frustum/box_fitting/l_shape_fitter.py" ]; then
-  if [ -d "$AUTOLABEL_ROOT/pose-frustum-3d/pose_frustum" ]; then
-    POSE_FRUSTUM_HOST_DIR="$AUTOLABEL_ROOT/pose-frustum-3d"
-  elif [ -d "$AUTOLABEL_ROOT/../pose-frustum-3d/pose_frustum" ]; then
-    POSE_FRUSTUM_HOST_DIR="$(cd "$AUTOLABEL_ROOT/../pose-frustum-3d" && pwd)"
-  fi
-fi
-if [ -n "$POSE_FRUSTUM_HOST_DIR" ] && [ -d "$POSE_FRUSTUM_HOST_DIR" ]; then
-  COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.autolabel.pose-frustum.yml")
-  export AUTOLABEL_POSE_FRUSTUM_HOST_DIR="$POSE_FRUSTUM_HOST_DIR"
 fi
 
 export AUTOLABEL_ROOT

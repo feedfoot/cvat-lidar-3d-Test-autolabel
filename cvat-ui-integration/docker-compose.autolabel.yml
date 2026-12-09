@@ -18,10 +18,11 @@ services:
       AUTOLABEL_WORKSPACES_DIR: "/app/workspaces"
       AUTOLABEL_MODELS_DIR: "/app/weights"
       AUTOLABEL_ENV_FILE: "/app/workspaces/.env.docker"
-      AUTOLABEL_POSE_FRUSTUM_DIR: "${AUTOLABEL_POSE_FRUSTUM_DIR:-/app}"
       AUTOLABEL_DEVICE: "${AUTOLABEL_DEVICE:-auto}"
-      YOLO_AUTOINSTALL: "false"
-      YOLO_CONFIG_DIR: "/tmp/.ultralytics"
+      # AutoExpert GPU worker (cvat_3d/docker-compose.worker.yml in the AutoExpert repo). New tasks of the CVAT
+      # project AUTOEXPERT_WATCH_PROJECT_ID are pre-labelled; CVAT_WEBHOOK_SECRET (in .env) is for the optional webhook.
+      AUTOEXPERT_WORKER_URL: "${AUTOEXPERT_WORKER_URL:-http://autoexpert_worker:8770}"
+      AUTOEXPERT_WATCH_PROJECT_ID: "${AUTOEXPERT_WATCH_PROJECT_ID:-}"
     volumes:
       - "${AUTOLABEL_ROOT:?Set AUTOLABEL_ROOT}/weights:/app/weights"
       - "${AUTOLABEL_ROOT:?Set AUTOLABEL_ROOT}/workspaces:/app/workspaces"

@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 
 from app.cvat.client import CVATClient
-from app.modules.lidar_3d.pose_frustum_runner import _parse_pcd_bytes
+from app.modules.lidar_3d.tools.pcd_io import parse_pcd_bytes
 from app.modules.lidar_3d.qc_rules import QCConfig, boxes_from_cvat_annotations, run_qc
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ def _points_from_frame_bytes(raw: bytes) -> Optional[np.ndarray]:
     # Headers can be long: nuScenes frames carry the calibration of six cameras.
     if b"\nDATA " not in raw[:262144]:
         return None
-    pts, _calib = _parse_pcd_bytes(raw)
+    pts, _calib = parse_pcd_bytes(raw)
     if pts is None or len(pts) == 0:
         return None
     return np.asarray(pts[:, :3], dtype=np.float64)

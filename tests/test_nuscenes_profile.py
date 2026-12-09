@@ -24,7 +24,6 @@ from app.core.ir import CanonicalTrack
 from app.cvat.client import CVATClient
 from app.cvat.media_downloader import MediaDownloader
 from app.cvat.task_service import CVATLabelInfo, TaskMetadata
-from app.modules.lidar_3d.adapter import Lidar3DDetectionAdapter, _resolve_3d_label
 from app.modules.lidar_3d.nuscenes_profile import (
     NUSC_CAMERAS,
     NUSC_DET_CLASSES,
@@ -37,13 +36,7 @@ from app.modules.lidar_3d.nuscenes_profile import (
     rot_z,
     wrap_angle,
 )
-from app.modules.lidar_3d.nuscenes_pipeline import NuScenesPipelineConfig
-from app.modules.lidar_3d.pose_frustum_runner import (
-    CuboidPrediction3D,
-    _parse_pcd_bytes,
-    box7_to_cvat_cuboid16,
-    load_pointcloud_and_calib,
-)
+from app.modules.lidar_3d.tools.pcd_io import parse_pcd_bytes
 from app.server import PlatformContainer, create_app
 from tests.mock_cvat_server import MockCVATServer, MockCVATState, make_synthetic_jpeg
 
@@ -114,7 +107,7 @@ class TestNuScenesProfile(unittest.TestCase):
         np.testing.assert_allclose(parsed_calib.cameras["CAM_FRONT"].K, K, atol=1e-6)
         np.testing.assert_allclose(parsed_calib.cameras["CAM_FRONT"].T_lidar_to_cam, T, atol=1e-6)
 
-        parsed_pts, _ = _parse_pcd_bytes(raw)
+        parsed_pts, _ = parse_pcd_bytes(raw)
         self.assertEqual(parsed_pts.shape, (3, 4))
         np.testing.assert_allclose(parsed_pts, pts, atol=1e-5)
         self.assertIsNone(parsed_calib.T_lidar_to_global)
@@ -128,34 +121,6 @@ class TestNuScenesProfile(unittest.TestCase):
         parsed = parse_nuscenes_pcd_header(raw)
         assert parsed is not None
         np.testing.assert_allclose(parsed.T_lidar_to_global, pose, atol=1e-6)
-
-    def test_five_col_bin_loading_nuscenes_profile(self) -> None:
-        arr5 = np.array(
-            [
-                [1.0, 2.0, 0.1, 100.0, 3.0],
-                [-2.0, 5.0, -0.5, 55.0, 12.0],
-            ],
-            dtype=np.float32,
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "sample.pcd.bin"
-            p.write_bytes(arr5.tobytes())
-            pts, _ = load_pointcloud_and_calib(p, profile="nuscenes")
-            self.assertEqual(pts.shape, (2, 4))
-            np.testing.assert_allclose(pts, arr5[:, :4], atol=1e-6)
-
-    def test_resolve_3d_label_nuscenes_dotted_names(self) -> None:
-        labels = [
-            CVATLabelInfo(id=1, name="vehicle.car", type="cuboid"),
-            CVATLabelInfo(id=2, name="human.pedestrian.adult", type="cuboid"),
-            CVATLabelInfo(id=3, name="bicycle", type="cuboid"),
-            CVATLabelInfo(id=4, name="movable_object.trafficcone", type="cuboid"),
-        ]
-        self.assertEqual(_resolve_3d_label("Car", labels), "vehicle.car")
-        self.assertEqual(_resolve_3d_label("Van", labels), "vehicle.car")
-        self.assertEqual(_resolve_3d_label("Pedestrian", labels), "human.pedestrian.adult")
-        self.assertEqual(_resolve_3d_label("Cyclist", labels), "bicycle")
-        self.assertEqual(_resolve_3d_label("traffic_cone", labels), "movable_object.trafficcone")
 
     def test_multicam_zip_context_image_download(self) -> None:
         state = MockCVATState()
@@ -210,154 +175,6 @@ class TestNuScenesProfile(unittest.TestCase):
             frame_names={0: "scene_000.pcd", 1: "scene_001.pcd"},
             labels=[CVATLabelInfo(id=1, name="car", type="cuboid")],
         )
-
-    def test_canonical_track_output_mode_tracks(self) -> None:
-        settings = load_settings(root_dir=PROJECT_ROOT)
-        mgr = LocalModelManager(settings)
-        adapter = Lidar3DDetectionAdapter()
-        frames = [(0, Path("scene_000.pcd")), (1, Path("scene_001.pcd"))]
-
-        def _car(x: float) -> CuboidPrediction3D:
-            return CuboidPrediction3D(
-                cls_type="car",
-                cuboid_points=box7_to_cvat_cuboid16(np.array([x, 12.0, -1.0, 4.5, 1.9, 1.6, 0.0])),
-                heading_points=None,
-                confidence=0.8,
-                track_id=1,
-                occluded=False,
-                attributes={},
-                num_pts=120,
-            )
-
-        mock_pipe = MagicMock()
-        mock_pipe.config = NuScenesPipelineConfig()
-        mock_pipe.extract_frame_candidates.return_value = []
-        mock_det = MagicMock()
-        mock_det.detect_image.return_value = []
-        with patch.object(adapter, "_build_nuscenes_pipeline", return_value=(mock_det, mock_pipe)), patch.object(
-            adapter, "_collect_nuscenes_camera_images", return_value={"CAM_FRONT": np.zeros((9, 16, 3), np.uint8)}
-        ), patch.object(adapter, "_load_nuscenes_frame_calib", return_value=self._one_camera_calib()), patch(
-            "app.modules.lidar_3d.adapter.load_pointcloud_and_calib",
-            return_value=(np.zeros((20, 4), dtype=np.float32), None),
-        ), patch(
-            "app.modules.lidar_3d.adapter.NuScenesGlobalTracker.refine_sequence",
-            return_value={0: [_car(0.0)], 1: [_car(0.5)]},
-        ):
-            recs = adapter.predict_sequence(
-                frames,
-                self._track_meta(),
-                {"output_mode": "tracks", "track_anchor_refine": False},
-                BackendType.LOCAL,
-                mgr,
-            )
-        self.assertEqual(len(recs), 1)
-        track = recs[0]
-        self.assertIsInstance(track, CanonicalTrack)
-        self.assertTrue(track.track_key.startswith("pf3d_"))
-        self.assertEqual([kf.frame for kf in track.keyframes], [0, 1])
-        self.assertEqual(track.keyframes[0].shape_type, ShapeType.CUBOID)
-
-    def test_frame_without_cameras_or_calibration_is_rejected(self) -> None:
-        settings = load_settings(root_dir=PROJECT_ROOT)
-        mgr = LocalModelManager(settings)
-        adapter = Lidar3DDetectionAdapter()
-        frames = [(0, Path("scene_000.pcd"))]
-        cases = {
-            "no camera images": ({}, self._one_camera_calib()),
-            "no calibration": ({"CAM_FRONT": np.zeros((9, 16, 3), np.uint8)}, None),
-        }
-        for name, (images, calib) in cases.items():
-            with self.subTest(name), patch.object(
-                adapter, "_build_nuscenes_pipeline", return_value=(MagicMock(), MagicMock())
-            ), patch.object(adapter, "_collect_nuscenes_camera_images", return_value=images), patch.object(
-                adapter, "_load_nuscenes_frame_calib", return_value=calib
-            ), patch(
-                "app.modules.lidar_3d.adapter.load_pointcloud_and_calib",
-                return_value=(np.zeros((20, 4), dtype=np.float32), None),
-            ):
-                with self.assertRaises(ConfigurationError):
-                    adapter.predict_sequence(frames, self._track_meta(), {}, BackendType.LOCAL, mgr)
-
-    def test_e2e_nuscenes_real_frame_if_downloaded(self) -> None:
-        mini_dir = PROJECT_ROOT / "datasets" / "nuscenes" / "v1.0-mini"
-        if not mini_dir.is_dir():
-            self.skipTest("nuScenes v1.0-mini not downloaded yet.")
-
-        from scripts.nuscenes_prepare_cvat_task import prepare_scene
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            out_dir = tmp_path / "datasets" / "nuscenes_cvat"
-            manifest = prepare_scene(
-                dataroot=PROJECT_ROOT / "datasets" / "nuscenes",
-                version="v1.0-mini",
-                scene_name="scene-0061",
-                max_samples=1,
-                out_dir=out_dir,
-                create_task=False,
-                task_name="Test nuScenes 1-frame",
-            )
-            zip_path = Path(manifest["zip_path"])
-            stem = manifest["frames"][0]["stem"]
-
-            state = MockCVATState()
-            state.add_task(
-                task_id=901,
-                name="nuScenes-mini E2E",
-                labels=[{"id": i + 1, "name": c, "type": "cuboid", "attributes": []} for i, c in enumerate(NUSC_DET_CLASSES)],
-                num_frames=1,
-                dimension="3d",
-                job_id=9010,
-            )
-            state.data_meta[901]["frames"][0]["name"] = f"pointcloud/{stem}.pcd"
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                state.frames[(901, 0)] = zf.read(f"pointcloud/{stem}.pcd")
-                ctx_buf = io.BytesIO()
-                with zipfile.ZipFile(ctx_buf, "w") as czf:
-                    for cam in NUSC_CAMERAS:
-                        arc = f"related_images/{stem}_pcd/{cam}.jpg"
-                        if arc in zf.namelist():
-                            czf.writestr(f"{cam}.jpg", zf.read(arc))
-                state.context_images[(901, 0)] = ctx_buf.getvalue()
-            state.forbid_task_access.add(901)
-
-            settings = load_settings(root_dir=PROJECT_ROOT)
-            settings.workspaces_dir = tmp_path / "ws"
-            settings.cvat_host = "http://cvat.mock.local"
-            settings.cvat_token = "tok"
-            settings.device = "cpu"
-
-            with MockCVATServer(state) as srv:
-                tc = TestClient(
-                    create_app(
-                        PlatformContainer(settings=settings, cvat_transport_adapter=srv.transport_adapter)
-                    )
-                )
-                job = tc.post(
-                    "/api/jobs",
-                    json={
-                        "task_id": 901,
-                        "module_id": "det_lidar_3d",
-                        "backend_type": "local",
-                        "params": {
-                            "output_mode": "shapes",
-                            "confidence": 0.30,
-                            "vlm_mode": "off",  # the default would call the paid Gemini API
-                        },
-                    },
-                ).json()
-                done = _wait_job(tc, job["job_id"])
-                self.assertEqual(done["state"], "completed", done.get("error"))
-                self.assertGreater(done["generated_count"], 0)
-                up = tc.post(
-                    f"/api/jobs/{job['job_id']}/upload",
-                    json={"merge_mode": "safe_append", "chunk_size": 50},
-                ).json()
-                self.assertGreater(len(up["receipt"]["created_shape_ids"]), 0)
-                for sh in state.annotations[901]["shapes"]:
-                    self.assertEqual(sh["type"], "cuboid")
-                    self.assertEqual(len(sh["points"]), 16)
-
 
 if __name__ == "__main__":
     unittest.main()

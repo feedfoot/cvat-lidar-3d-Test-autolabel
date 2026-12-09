@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from app.core.exceptions import ConfigurationError
-from app.modules.lidar_3d.nuscenes_pipeline import _box_corners_3d
+from app.modules.lidar_3d.tools.boxes import box_corners_3d
 from app.modules.lidar_3d.nuscenes_profile import wrap_angle
 from app.modules.lidar_3d.qc_rules import _PRIORS
 
@@ -133,7 +133,7 @@ def label_to_yaw(label: str, phi: float) -> Optional[float]:
 def box_2d(box7: Sequence[float], K: np.ndarray, T_lidar_to_cam: np.ndarray, width: int, height: int
            ) -> Optional[Tuple[float, float, float, float]]:
     """2D box of the projected corners in front of the camera, clipped to the image; None if not visible."""
-    corners = _box_corners_3d(box7)
+    corners = box_corners_3d(box7)
     pts = (T_lidar_to_cam @ np.hstack([corners, np.ones((8, 1))]).T)[:3]
     front = pts[2] > MIN_Z_M
     if int(front.sum()) < 1:

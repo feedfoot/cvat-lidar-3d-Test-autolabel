@@ -18,7 +18,6 @@ from app.core.exceptions import (
     ModelNotInstalledError,
 )
 
-os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 logger = logging.getLogger(__name__)

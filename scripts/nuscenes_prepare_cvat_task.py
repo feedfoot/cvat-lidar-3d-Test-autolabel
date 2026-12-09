@@ -24,72 +24,22 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.config import load_settings
 from app.modules.lidar_3d.nuscenes_dataset import NuScenesMini
-from app.modules.lidar_3d.nuscenes_profile import NUSC_DET_CLASSES, build_nuscenes_pcd_bytes
+from app.modules.lidar_3d.autoexpert_adapter import AUTOEXPERT_CLASSES
+from app.modules.lidar_3d.nuscenes_profile import build_nuscenes_pcd_bytes
 
 
 def _build_cvat_labels(models_mod: Any) -> List[Any]:
-    try:
-        attrs = [
-            models_mod.AttributeRequest(
-                name="lqs_flag",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("select"),
-                values=["OK", "REVIEW", "POOR"],
-                default_value="OK",
-            ),
-            models_mod.AttributeRequest(
-                name="lqs_score",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("text"),
-                values=["0.00"],
-                default_value="0.00",
-            ),
-            models_mod.AttributeRequest(
-                name="branch",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("select"),
-                values=["A_vehicle_lshape", "B_pose_guided"],
-                default_value="A_vehicle_lshape",
-            ),
-            models_mod.AttributeRequest(
-                name="size_clamped",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("select"),
-                values=["none", "min", "max"],
-                default_value="none",
-            ),
-            models_mod.AttributeRequest(
-                name="camera",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("text"),
-                values=[""],
-                default_value="",
-            ),
-            # Written only when the pipeline runs with vlm_mode on (virtual expert).
-            models_mod.AttributeRequest(
-                name="yaw_source",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("text"),
-                values=[""],
-                default_value="",
-            ),
-            models_mod.AttributeRequest(
-                name="vlm_view",
-                mutable=True,
-                input_type=models_mod.InputTypeEnum("text"),
-                values=[""],
-                default_value="",
-            ),
-        ]
-        return [
-            models_mod.PatchedLabelRequest(name=cls_name, type="cuboid", attributes=attrs)
-            for cls_name in NUSC_DET_CLASSES
-        ]
-    except Exception:
-        return [
-            models_mod.PatchedLabelRequest(name=cls_name, type="cuboid")
-            for cls_name in NUSC_DET_CLASSES
-        ]
+    """The 18 AutoExpert guideline classes; ``autoexpert_class`` keeps the class when a parent label is used."""
+    attrs = [
+        models_mod.AttributeRequest(
+            name="autoexpert_class",
+            mutable=True,
+            input_type=models_mod.InputTypeEnum("text"),
+            values=[""],
+            default_value="",
+        ),
+    ]
+    return [models_mod.PatchedLabelRequest(name=c, type="cuboid", attributes=attrs) for c in AUTOEXPERT_CLASSES]
 
 
 def prepare_scene(
@@ -101,6 +51,7 @@ def prepare_scene(
     out_dir: Path,
     create_task: bool,
     task_name: str,
+    project_id: int | None = None,
 ) -> Dict[str, Any]:
     ds = NuScenesMini(dataroot=dataroot, version=version)
     selected_tokens = ds.scene_sample_tokens(scene_name, max_samples=max_samples)
@@ -191,9 +142,14 @@ def prepare_scene(
         ) as client:
             if settings.cvat_org:
                 client.organization_slug = settings.cvat_org
-            labels = _build_cvat_labels(models)
+            # A task in a project takes the project's labels (and its create:task webhook).
+            spec = (
+                models.TaskWriteRequest(name=task_name, project_id=project_id)
+                if project_id
+                else models.TaskWriteRequest(name=task_name, labels=_build_cvat_labels(models))
+            )
             task = client.tasks.create_from_data(
-                spec=models.TaskWriteRequest(name=task_name, labels=labels),
+                spec=spec,
                 resources=[str(zip_path)],
                 data_params={"image_quality": 95, "sorting_method": "natural"},
             )
@@ -219,6 +175,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=PROJECT_ROOT / "datasets" / "nuscenes_cvat")
     parser.add_argument("--create-task", action="store_true")
     parser.add_argument("--task-name", default="")
+    parser.add_argument("--project-id", type=int, default=None, help="Create the task in this CVAT project")
     args = parser.parse_args()
 
     tname = args.task_name or f"nuScenes-mini {args.scene} ({args.max_samples} frames)"
@@ -230,6 +187,7 @@ def main() -> int:
         out_dir=args.out_dir,
         create_task=args.create_task,
         task_name=tname,
+        project_id=args.project_id,
     )
     return 0
 

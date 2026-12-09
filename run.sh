@@ -15,11 +15,9 @@ if [ ! -x "$VENV_DIR/bin/python" ]; then
     fi
 fi
 
-mkdir -p "$ROOT_DIR/.ultralytics" "$ROOT_DIR/workspaces"
+mkdir -p "$ROOT_DIR/workspaces"
 
-export YOLO_AUTOINSTALL=false
 export PYTORCH_ENABLE_MPS_FALLBACK=1
-export YOLO_CONFIG_DIR="$ROOT_DIR/.ultralytics"
 
 if [ "$#" -eq 0 ]; then
     exec "$VENV_DIR/bin/python" -m app.main serve --host 127.0.0.1 --port 8766

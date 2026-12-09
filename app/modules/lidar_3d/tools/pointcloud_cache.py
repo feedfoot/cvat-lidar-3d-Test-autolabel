@@ -21,7 +21,7 @@ import numpy as np
 from app.core.exceptions import AutoLabelError
 from app.cvat.client import CVATClient
 from app.modules.lidar_3d.nuscenes_profile import parse_nuscenes_pcd_header
-from app.modules.lidar_3d.pose_frustum_runner import _parse_pcd_bytes
+from app.modules.lidar_3d.tools.pcd_io import parse_pcd_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ def parse_frame(job_id: int, frame: int, raw: bytes) -> FrameCloud:
         pcd = _pcd_payload(raw)
         if b"\nDATA " not in pcd[:262144]:
             raise FrameDataError("the frame is not a PCD point cloud")
-        pts, _calib = _parse_pcd_bytes(pcd)
+        pts, _calib = parse_pcd_bytes(pcd)
     except FrameDataError as exc:
         raise FrameDataError(f"Job {job_id}, frame {frame}: {exc}") from exc
     except ValueError as exc:
